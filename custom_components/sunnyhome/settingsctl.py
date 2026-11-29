@@ -612,6 +612,8 @@ class Controller:
         go) restores the lease roles first, then the program in the day-off order; "lease" or "program" only that scope."""
         d = self.d
         if d is None or d["state"] == "idle":
+            if d is not None and scope in (None, "program") and (d.get("program") or {}).get("pending"):
+                d["program"]["pending"] = None  # HOME-021 (docs/59 section 7.5): a later day's program waiting on an idle device is never written either
             return None, 0
         self.last_restore = self.wall()
         changed, sent = False, 0

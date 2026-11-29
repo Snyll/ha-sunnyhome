@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResu
 from homeassistant.const import CONF_CODE, CONF_TOKEN, CONF_URL
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import translation
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     EntitySelector,
@@ -25,26 +26,21 @@ from homeassistant.helpers.selector import (
 )
 
 from . import (
-    binary_shareable, device_choices, heat_controllable, heat_shareable, inverter_entries, link_inverter, oldest_entry, TITLE, other_wallbox_ids, payload, person_shareable, sensor_shareable,
-    settings_inverter, settings_runner, settings_timings, shareable, solax_charger, solax_remote, unshared_entries,
+    binary_shareable, device_choices, heat_controllable, heat_shareable, instance_key, inverter_entries, link_inverter, oldest_entry, path_held, path_open, TITLE, other_wallbox_ids, payload, person_shareable, sensor_shareable,
+    settings_inverter, settings_runner, settings_timings, shareable, sibling_ids, siblings, solax_charger, solax_remote, unshared_entries,
 )
 from .const import (
     CONF_BINARY, CONF_CONTROL, CONF_DEVICES, CONF_ENTITIES, CONF_HEAT, CONF_HUB, CONF_INVERTER, CONF_LINK_ID, CONF_OTHER_WALLBOX, CONF_OW_CURRENT, CONF_OW_ENERGY, CONF_OW_POWER,
-    CONF_BACKUP_LOADS, CONF_OW_STATUS, CONF_OW_SWITCH, CONF_PEOPLE, CONF_SENSORS, CONF_SETTINGS_CONTROL, CONF_WALLBOX, DEFAULT_URL, DOMAIN,
+    CONF_BACKUP_LOADS, CONF_OW_STATUS, CONF_OW_SWITCH, CONF_PEOPLE, CONF_SENSORS, CONF_SETTINGS_CONTROL, CONF_WALLBOX, DEFAULT_URL, DOMAIN, OW_FIELDS, OW_KEYS,
 )
 
 _LOGGER = logging.getLogger(__name__)
 _PAIR_ERRORS = {401: "pairing_invalid", 409: "link_limit"}
 USER_SCHEMA = vol.Schema({vol.Required(CONF_URL, default=DEFAULT_URL): str, vol.Required(CONF_CODE): str})
 CODE_SCHEMA = vol.Schema({vol.Required(CONF_CODE): str})
-# WALLBOX-005: the Other wallbox step's fields, with the entity selector that offers each its own kind of entity
-OTHER_WALLBOX_FIELDS = {
-    CONF_OW_POWER: EntitySelectorConfig(domain="sensor", device_class="power"),
-    CONF_OW_CURRENT: EntitySelectorConfig(domain="number"),
-    CONF_OW_SWITCH: EntitySelectorConfig(domain="switch"),
-    CONF_OW_ENERGY: EntitySelectorConfig(domain="sensor", device_class="energy"),
-    CONF_OW_STATUS: EntitySelectorConfig(domain="sensor"),
-}
+# HOME-002: the options hint, shown only beside another running entry, so it is filled into the init description's {hint}; it is kept under
+# options.abort because hassfest accepts free keys there (a data_description key must name a form field)
+HINT = f"component.{DOMAIN}.options.abort.siblings_hint"
 
 
 class SunnyHomeConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -97,10 +93,13 @@ class SunnyHomeConfigFlow(ConfigFlow, domain=DOMAIN):
             errors[CONF_CODE] = "invalid_code"
             return None
         name = "".join(c for c in self.hass.config.location_name if c.isprintable())[:64] or "Home Assistant"
+        body = {"code": code, "instanceName": name}
+        if instance := await instance_key(self.hass):  # HOME-010: groups this Home Assistant's entries; a server before HOME-010 refuses the key (422), so the backend deploys first (docs/59 §7.4)
+            body["instanceId"] = instance
         try:
             async with async_get_clientsession(self.hass).post(
                 f"{url}/api/ha/v1/pair",
-                json={"code": code, "instanceName": name},
+                json=body,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 if resp.status == 200:
@@ -167,29 +166,28 @@ class SunnyHomeOptionsFlow(OptionsFlow):
         # PLAN-031 integration: a heat entity without a target is not offered for control (HA-021, D7: one with a low and a high target is)
         control_options = options + [o for o in heat_options if heat_controllable(self.hass.states.get(o["value"]))]
         device_options = [SelectOptionDict(value=device_id, label=label) for device_id, label, _ in device_choices(self.hass, other_wallbox_ids(self.config_entry.options))]
-        offered = {CONF_ENTITIES: options, CONF_CONTROL: control_options, CONF_SENSORS: sensor_options, CONF_BINARY: binary_options, CONF_PEOPLE: people_options,
-                   CONF_HEAT: heat_options, CONF_DEVICES: device_options}
+        # HA-021: whole devices first; HA-014: the control list
+        offered = {CONF_DEVICES: device_options, CONF_ENTITIES: options, CONF_CONTROL: control_options, CONF_SENSORS: sensor_options, CONF_BINARY: binary_options,
+                   CONF_PEOPLE: people_options, CONF_HEAT: heat_options}
+        hint = ""
+        if siblings(self.hass, self.config_entry):  # HOME-002: what another running entry shares is not offered; this entry's own ticks stay
+            taken = sibling_ids(self.hass, self.config_entry)
+            own = {e for key in offered for e in (user_input or self.config_entry.options).get(key, [])}
+            device_ents = {device_id: ents for device_id, _, ents in device_choices(self.hass, other_wallbox_ids(self.config_entry.options))}
+            free = lambda value: value in own or (value not in taken and not any(e.entity_id in taken for e in device_ents.get(value, ())))  # noqa: E731
+            offered = {key: [o for o in listed if free(o["value"])] for key, listed in offered.items()}
+            texts = await translation.async_get_translations(self.hass, self.hass.config.language, "options", [DOMAIN])
+            hint = texts.get(HINT, "")
         # A ticked device that is gone or no longer shareable would fail the selector's validation.
         current = {
             key: [e for e in (user_input or self.config_entry.options).get(key, []) if e in {o["value"] for o in listed}]
             for key, listed in offered.items()
         }
-        selector = SelectSelector(SelectSelectorConfig(options=options, multiple=True, mode=SelectSelectorMode.LIST))
-        sensor_selector = SelectSelector(SelectSelectorConfig(options=sensor_options, multiple=True, mode=SelectSelectorMode.LIST))
-        binary_selector = SelectSelector(SelectSelectorConfig(options=binary_options, multiple=True, mode=SelectSelectorMode.LIST))
-        people_selector = SelectSelector(SelectSelectorConfig(options=people_options, multiple=True, mode=SelectSelectorMode.LIST))
-        control_selector = SelectSelector(SelectSelectorConfig(options=control_options, multiple=True, mode=SelectSelectorMode.LIST))  # HA-014
-        heat_selector = SelectSelector(SelectSelectorConfig(options=heat_options, multiple=True, mode=SelectSelectorMode.LIST))
-        # HA-021: whole devices first; a list of the devices that may be shared (an excluded one is never offered), as the entity lists are
-        device_selector = SelectSelector(SelectSelectorConfig(options=device_options, multiple=True, mode=SelectSelectorMode.LIST))
-        schema = vol.Schema({
-            vol.Optional(CONF_DEVICES): device_selector,
-            vol.Optional(CONF_ENTITIES): selector, vol.Optional(CONF_CONTROL): control_selector, vol.Optional(CONF_SENSORS): sensor_selector,
-            vol.Optional(CONF_BINARY): binary_selector, vol.Optional(CONF_PEOPLE): people_selector,
-            vol.Optional(CONF_HEAT): heat_selector,
-        })
+        # each a list of what may be shared (an excluded device or entity is never offered)
+        schema = vol.Schema({vol.Optional(key): SelectSelector(SelectSelectorConfig(options=listed, multiple=True, mode=SelectSelectorMode.LIST))
+                             for key, listed in offered.items()})
         return self.async_show_form(
-            step_id="init", data_schema=self.add_suggested_values_to_schema(schema, current), errors=errors
+            step_id="init", data_schema=self.add_suggested_values_to_schema(schema, current), errors=errors, description_placeholders={"hint": hint}
         )
 
     async def async_step_hub(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -216,9 +214,12 @@ class SunnyHomeOptionsFlow(OptionsFlow):
         return SimpleNamespace(entry_id=self.config_entry.entry_id, options={**self.config_entry.options, **self._data})
 
     async def _inverter_or_wallbox(self) -> ConfigFlowResult:
-        """BAT-008: the inverter-control step only with a single hub that has all four entities; else the option is off."""
-        reads = link_inverter(self.hass, self._unsaved())
-        if solax_remote(self.hass) is None or reads is None:  # HA-028: never for an entry that will read no inverter
+        """BAT-008: the inverter-control step only when this entry's hub has all four entities (HOME-021: on an open path); else the option is off."""
+        unsaved = self._unsaved()
+        if path_held(self.hass, unsaved) and not path_open(self.hass, unsaved):  # HOME-021: not offered now (a restart, the switch off): the stored choice stays
+            self._data[CONF_INVERTER] = bool(self.config_entry.options.get(CONF_INVERTER))
+            return await self._settings_or_wallbox()
+        if not path_open(self.hass, unsaved) or solax_remote(self.hass, unsaved) is None:  # HA-028, HOME-021: only the inverter this entry will read
             self._data[CONF_INVERTER] = False
             return await self._settings_or_wallbox()
         return await self.async_step_inverter()
@@ -287,7 +288,7 @@ class SunnyHomeOptionsFlow(OptionsFlow):
         energy sensor and a status sensor are optional, and the control opt-in is off by default with its own warning."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            values = {key: user_input.get(key) or None for key in OTHER_WALLBOX_FIELDS}
+            values = {key: user_input.get(key) or None for key in OW_KEYS}
             number = self.hass.states.get(values[CONF_OW_CURRENT]) if values[CONF_OW_CURRENT] else None
             bad = payload.other_wallbox_error(values[CONF_OW_POWER], values[CONF_OW_CURRENT], number.attributes if number else None)
             if bad:
@@ -295,13 +296,16 @@ class SunnyHomeOptionsFlow(OptionsFlow):
             else:
                 chosen = {key: value for key, value in values.items() if value and values[CONF_OW_POWER]}  # none without a wallbox
                 return self.async_create_entry(data={**self._data, **chosen, CONF_OTHER_WALLBOX: bool(chosen and user_input.get(CONF_OTHER_WALLBOX))})
+        current = user_input or self.config_entry.options
+        # HOME-002: an entity another running entry shares is not offered, unless this entry has it already
+        taken = sorted(sibling_ids(self.hass, self.config_entry) - {current.get(key) for key in OW_KEYS})
         schema = vol.Schema({
-            **{vol.Optional(key): EntitySelector(config) for key, config in OTHER_WALLBOX_FIELDS.items()},
+            **{vol.Optional(key): EntitySelector(EntitySelectorConfig(**config, **({"exclude_entities": taken} if taken else {})))
+               for key, config in OW_FIELDS.items()},
             vol.Required(CONF_OTHER_WALLBOX, default=bool(self.config_entry.options.get(CONF_OTHER_WALLBOX))): bool,
         })
-        current = user_input or self.config_entry.options
         return self.async_show_form(
-            step_id="other_wallbox", data_schema=self.add_suggested_values_to_schema(schema, {key: current[key] for key in OTHER_WALLBOX_FIELDS if current.get(key)}),
+            step_id="other_wallbox", data_schema=self.add_suggested_values_to_schema(schema, {key: current[key] for key in OW_KEYS if current.get(key)}),
             errors=errors,
         )
 

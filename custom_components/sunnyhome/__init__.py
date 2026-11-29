@@ -83,7 +83,7 @@ from homeassistant.util import dt as dt_util
 from . import payload, settings_runner
 from .const import (
     CONF_BINARY, CONF_CONTROL, CONF_DEVICES, CONF_ENTITIES, CONF_HEAT, CONF_HUB, CONF_INVERTER, CONF_OTHER_WALLBOX, CONF_OW_CURRENT, CONF_OW_ENERGY,
-    CONF_OW_POWER, CONF_OW_STATUS, CONF_OW_SWITCH, CONF_PEOPLE, CONF_SENSORS, CONF_SETTINGS_CONTROL, CONF_WALLBOX, DOMAIN, VERSION,
+    CONF_OW_POWER, CONF_OW_STATUS, CONF_OW_SWITCH, CONF_PEOPLE, CONF_SENSORS, CONF_SETTINGS_CONTROL, CONF_WALLBOX, DOMAIN, OW_KEYS, SHARE_KEYS, VERSION,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,6 +106,9 @@ NOT_NUMERIC = frozenset({"enum", "timestamp", "date"})  # HA-021: sensor classes
 ISSUE_OLD = "server_older"  # HA-021: devices are ticked but SunnyHome does not take the 0.20.0 shape yet
 ISSUE_TRIM = "devices_trimmed"  # HA-021: whole devices pass the caps or the byte budget
 ISSUE_WALLBOX = "wallbox_elsewhere"  # HA-028: Wallbox control is on, but another SunnyHome entry posts and controls the charger
+CONTROL_PATH, CONTROL_PATH_HELD = "X-SunnyHome-Control-Path", "held"  # HOME-021 (D20): the server's HomeAssistantDeviceController.CONTROL_PATH
+ISSUE_TWICE = "ticked_twice"  # HOME-002: something this entry ticked is ticked in another running SunnyHome entry too
+TWICE_MAX = 5  # HOME-002: repair issues per entry, one per duplicate (the next ones show once these are fixed)
 RELOAD_S = 30  # HA-021: an entity registry change of a shared device reloads the entry after this quiet time
 BACKOFF_MIN, BACKOFF_MAX = 10, 300
 LEASE_TICK_S = 5  # how often due leases are checked
@@ -161,6 +164,17 @@ def link_inverter(hass: HomeAssistant, entry: ConfigEntry) -> tuple[str, ConfigE
 
 
 TITLE = "SunnyHome"  # the entry title the pairing gives (config_flow)
+
+
+async def instance_key(hass: HomeAssistant) -> str | None:
+    """HOME-010 (docs/59 §7.4): this Home Assistant's hashed instance id (payload.instance_hash), or None when HA has none to give."""
+    try:
+        from homeassistant.helpers import instance_id
+
+        return payload.instance_hash(await instance_id.async_get(hass))
+    except Exception as err:  # noqa: BLE001 - an id is optional: SunnyHome then shows the entry on its own
+        _LOGGER.debug("Instance id unavailable: %s", type(err).__name__)
+        return None
 
 
 def name_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -403,20 +417,64 @@ async def watch_energy(hass: HomeAssistant) -> None:
 
 def other_wallbox_ids(options) -> frozenset[str]:
     """HA-021: the Other wallbox entities (WALLBOX-005), never part of a whole-device share."""
-    return frozenset(options.get(key) for key in (CONF_OW_POWER, CONF_OW_CURRENT, CONF_OW_SWITCH, CONF_OW_ENERGY, CONF_OW_STATUS) if options.get(key))
+    return frozenset(options.get(key) for key in OW_KEYS if options.get(key))
+
+
+def shared_devices(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, list[er.RegistryEntry]]:
+    """HA-021: {device id: entities} of the ticked whole devices that expand (whole_device); HOME-002 compares the same."""
+    devices = entry.options.get(CONF_DEVICES) or []
+    if not devices:
+        return {}
+    registry, excluded, roles, ow = er.async_get(hass), unshared_entries(hass), energy_roles(hass), other_wallbox_ids(entry.options)
+    return {device_id: ents for device_id in devices if (ents := whole_device(registry, device_id, excluded, roles, ow))}
 
 
 def device_entities(hass: HomeAssistant, entry: ConfigEntry) -> list[er.RegistryEntry]:
     """HA-021: the entities of the ticked whole devices, once each, by entity id (no cap: the pusher caps what it sends)."""
-    devices = entry.options.get(CONF_DEVICES) or []
-    if not devices:
-        return []
-    registry, excluded, roles, ow = er.async_get(hass), unshared_entries(hass), energy_roles(hass), other_wallbox_ids(entry.options)
-    found = {}
-    for device_id in devices:
-        for ent in whole_device(registry, device_id, excluded, roles, ow) or ():
-            found.setdefault(ent.entity_id, ent)
+    found = {ent.entity_id: ent for ents in shared_devices(hass, entry).values() for ent in ents}
     return [found[key] for key in sorted(found)]
+
+
+def siblings(hass: HomeAssistant, entry: ConfigEntry) -> list[ConfigEntry]:
+    """HOME-002: the other running SunnyHome entries (HA-028 running_entries: a disabled or failed one does not count)."""
+    return [other for other in running_entries(hass, entry) if other.entry_id != entry.entry_id]
+
+
+def ticked_entity_ids(entry: ConfigEntry) -> frozenset[str]:
+    """HOME-002: the entities an entry ticked one by one (SHARE_KEYS: people are never compared) and its Other wallbox entities while that wallbox
+    is set up (left-over fields share nothing)."""
+    options = entry.options
+    return frozenset({eid for key in SHARE_KEYS for eid in options.get(key) or ()} | (other_wallbox_ids(options) if other_wallbox(entry) else set()))
+
+
+def posted_ids(hass: HomeAssistant, entry: ConfigEntry) -> frozenset[str]:
+    """HOME-002: what an entry shares, as ticks to compare: ticked_entity_ids, and its whole devices' ids and entities."""
+    devices = shared_devices(hass, entry)
+    return ticked_entity_ids(entry) | frozenset(devices) | {ent.entity_id for ents in devices.values() for ent in ents}
+
+
+def sibling_ids(hass: HomeAssistant, entry: ConfigEntry) -> frozenset[str]:
+    """HOME-002: everything the other running entries share (posted_ids); the options flow hides it. Empty, with no registry work, for one entry."""
+    return frozenset().union(*(posted_ids(hass, other) for other in siblings(hass, entry)))
+
+
+def ticked_twice(hass: HomeAssistant, entry: ConfigEntry) -> list[str]:
+    """HOME-002: the names of what this entry ticked that another running entry shares too (an entity, a whole device or one of its entities, an
+    Other wallbox entity), sorted. Both keep posting as before (docs/59 §7.2); the repair issue asks the owner to keep one."""
+    others = siblings(hass, entry)
+    if not others:
+        return []
+    taken = frozenset().union(*(posted_ids(hass, other) for other in others))
+    names = set()
+    for device_id, ents in shared_devices(hass, entry).items():
+        if device_id in taken or any(ent.entity_id in taken for ent in ents):
+            device = dr.async_get(hass).async_get(device_id)
+            names.add(((device.name_by_user or device.name) if device else None) or device_id)
+    registry = er.async_get(hass)
+    for eid in ticked_entity_ids(entry) & taken:
+        state, ent = hass.states.get(eid), registry.async_get(eid)
+        names.add((state.name if state else None) or (ent.name or ent.original_name if ent else None) or eid)
+    return sorted(names, key=str.casefold)
 
 
 def main_device(hass: HomeAssistant, device_id: str | None):
@@ -488,36 +546,78 @@ def hub_plugin(hub: ConfigEntry) -> str | None:
     return payload.plugin_name(hub.options.get("plugin") or hub.data.get("plugin"))
 
 
-def solax_entities(hass: HomeAssistant) -> tuple[dict[str, str], str | None]:
-    """BAT-008: the direct VPP entities of the single solax_modbus hub found by role (resolved by unique id), and the inverter device.
-    SMB-004: none for a hub of another brand's plugin (no control of Growatt, Solis or Sofar)."""
-    hubs = [entry for entry in hass.config_entries.async_entries(SOLAX) if not payload.ev_plugin(hub_plugin(entry))]  # EV-004
-    # GW-002: only while it is the single inverter entry; DEYE-003: a Deye entry is another inverter (a core Solarman plug is not)
-    if len(hubs) != 1 or hass.config_entries.async_entries(GOODWE) or deye_entries(hass):
+def control_hub(hass: HomeAssistant, entry: ConfigEntry) -> ConfigEntry | None:
+    """HOME-021 (docs/59 section 7.5): the hub of the inverter this entry reads (link_inverter: its pick or the single fallback, so one inverter is
+    controlled by one entry only) when that inverter's profile has the timed-mode path (payload.TIMED_CONTROL); None otherwise. Whether the path
+    is open is path_open's question. source-named: the timed-mode entities (REMOTE_KEYS, the export limit) are solax_modbus hub entities, so only
+    a solax_modbus hub is resolved here (SMB-004: a Growatt, Solis or Sofar plugin's profile has no timed-mode path); EV-004: never an EV hub."""
+    found = link_inverter(hass, entry)
+    if found is None or found[0] != SOLAX:
+        return None
+    return found[1] if hub_profile(found[1]) in payload.TIMED_CONTROL else None
+
+
+def hub_profile(hub: ConfigEntry) -> str:
+    """HOME-021: the profile a solax_modbus hub posts under (SMB-007: settings_integration of its plugin; the defaultForUnnamed profile when its
+    plugin says nothing, as before 0.7.3)."""
+    plugin = hub_plugin(hub)
+    return payload.settings_integration(plugin) if plugin else payload.DEFAULT_PROFILE
+
+
+def single_inverter(hass: HomeAssistant) -> bool:
+    """HOME-021: today's path: Home Assistant has exactly one inverter entry (BAT-008 to 0.33.0: one hub, no other inverter integration's entry).
+    It needs no offer, sends no header, and is unchanged."""
+    return len(inverter_entries(hass)) == 1
+
+
+def path_held(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """HOME-021 (D20): today's single-inverter gate holds back this entry's otherwise controllable path; then every states post says so
+    (X-SunnyHome-Control-Path: held) and the path opens only while the answer offers it. Never sent where today's path is open (the server's
+    first offer marks the inverter for good and its consent starts off)."""
+    return not single_inverter(hass) and control_hub(hass, entry) is not None
+
+
+def offered(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """HOME-021: the newest states answer of this entry's run carried "controlPath":1 (fail closed: an older server, the switch off or no answer
+    yet offers nothing; dropped at unload, so a reload or a changed pick asks again)."""
+    return bool(hass.data.get(DOMAIN, {}).get("control_path", {}).get(entry.entry_id)) if isinstance(hass.data, dict) else False
+
+
+def path_open(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """HOME-021: whether this entry may start control of its inverter (an apply, an export limit lower, the options step; the reported control
+    of a held path is the owner's option instead, PLAN-056 fix):
+    today's single-inverter path, or a held path the server offers. Exits, keepalives, restores and the removal exit of what was granted only need
+    control_hub, so a withdrawn offer still drains (section 7.5)."""
+    return control_hub(hass, entry) is not None and (single_inverter(hass) or offered(hass, entry))
+
+
+def solax_entities(hass: HomeAssistant, entry: ConfigEntry) -> tuple[dict[str, str], str | None]:
+    """BAT-008: the direct VPP entities of this entry's control hub found by role (resolved by unique id), and the inverter device.
+    HOME-021: the linked inverter's hub, never another one."""
+    hub = control_hub(hass, entry)
+    if hub is None:
         return {}, None
-    if not payload.solax_plugin(hub_plugin(hubs[0])):
-        return {}, None
-    prefix = f"{hubs[0].options.get('name') or hubs[0].data.get('name')}_"
+    prefix = f"{hub.options.get('name') or hub.data.get('name')}_"
     wanted = {(domain, prefix + key): role for role, (domain, key) in REMOTE_KEYS.items()}
     found, device = {}, None
-    for ent in er.async_entries_for_config_entry(er.async_get(hass), hubs[0].entry_id):
+    for ent in er.async_entries_for_config_entry(er.async_get(hass), hub.entry_id):
         if ent.platform == SOLAX and not ent.disabled and (role := wanted.get((ent.domain, ent.unique_id))):
             found[role] = ent.entity_id
             device = ent.device_id if role == "sensor" else device
     return found, device
 
 
-def solax_limit(hass: HomeAssistant) -> payload.LimitEntities | None:
-    """INVF-006: the entities the SolaX profile maps for the export limit on the single solax_modbus hub; None unless all are there. Never another hub's."""
-    control = payload.LIMIT_CONTROLS.get(SOLAX)
-    hubs = [entry for entry in hass.config_entries.async_entries(SOLAX) if not payload.ev_plugin(hub_plugin(entry))]
-    if control is None or len(hubs) != 1 or hass.config_entries.async_entries(GOODWE) or deye_entries(hass) or not payload.solax_plugin(hub_plugin(hubs[0])):
+def solax_limit(hass: HomeAssistant, entry: ConfigEntry) -> payload.LimitEntities | None:
+    """INVF-006: the entities the hub's profile maps for the export limit on this entry's control hub; None unless all are there. Never another hub's."""
+    hub = control_hub(hass, entry)
+    control = payload.LIMIT_CONTROLS.get(hub_profile(hub)) if hub else None
+    if control is None:
         return None
-    prefix = f"{hubs[0].options.get('name') or hubs[0].data.get('name')}_"
+    prefix = f"{hub.options.get('name') or hub.data.get('name')}_"
     unlock = control.get("unlock")
     named = {control["entity"], control["asleep"]["entity"]} | ({unlock["entity"]} if unlock else set())
     found = {}
-    for ent in er.async_entries_for_config_entry(er.async_get(hass), hubs[0].entry_id):
+    for ent in er.async_entries_for_config_entry(er.async_get(hass), hub.entry_id):
         key = f"{ent.domain}.{ent.unique_id[len(prefix):]}" if ent.unique_id.startswith(prefix) else None
         if ent.platform == SOLAX and not ent.disabled and key in named:
             found[key] = ent.entity_id
@@ -527,15 +627,15 @@ def solax_limit(hass: HomeAssistant) -> payload.LimitEntities | None:
                                  found[control["asleep"]["entity"]], frozenset(control["asleep"]["states"]))
 
 
-def solax_remote(hass: HomeAssistant) -> payload.Remote | None:
-    """BAT-008: the four direct VPP entities of the single solax_modbus hub; None unless all are there."""
-    found, device = solax_entities(hass)
+def solax_remote(hass: HomeAssistant, entry: ConfigEntry) -> payload.Remote | None:
+    """BAT-008: the four direct VPP entities of this entry's control hub; None unless all are there."""
+    found, device = solax_entities(hass, entry)
     return payload.Remote(**found, device_id=device) if len(found) == len(REMOTE_KEYS) else None
 
 
-def solax_physical(hass: HomeAssistant) -> payload.PhysicalInverter | None:
+def solax_physical(hass: HomeAssistant, entry: ConfigEntry) -> payload.PhysicalInverter | None:
     """Identity of the mode sensor's current hub and parent inverter device."""
-    remote = solax_remote(hass)
+    remote = solax_remote(hass, entry)
     if remote is None:
         return None
     entity = er.async_get(hass).async_get(remote.sensor)
@@ -550,7 +650,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     pusher = Pusher(hass, entry)
     pusher.history = HistoryRun(hass, entry, pusher)  # PAR-019: one run per start, once SunnyHome's answer asks for it
     await pusher.load()  # HA-021: the stored contract, so a restart posts the 0.20.0 shape at once
+    if instance := await instance_key(hass):  # HOME-010: on every post, so links paired before 0.32.0 are grouped too; older servers ignore it
+        pusher.headers["X-SunnyHome-Instance"] = instance
     entry.async_on_unload(async_track_time_interval(hass, pusher.tick, timedelta(seconds=10), name="SunnyHome push"))
+    entry.async_on_unload(pusher.unload)  # HOME-021: a reload (a changed pick) waits for a new offer
     name_entry(hass, entry)  # HA-030: before the update listener, so the new title causes no reload (an options save reloads into here)
     entry.async_on_unload(entry.add_update_listener(_reload))
     runner = CommandRunner(hass, entry)
@@ -593,7 +696,7 @@ async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ir.async_delete_issue(hass, DOMAIN, ISSUE)  # HA-027: the global id of 0.28.0 and older
-    for key in (ISSUE, ISSUE_OLD, ISSUE_TRIM, ISSUE_WALLBOX):  # HA-021: raised again by the next push if still true
+    for key in (ISSUE, ISSUE_OLD, ISSUE_TRIM, ISSUE_WALLBOX, *(f"{ISSUE_TWICE}_{n}" for n in range(TWICE_MAX))):  # HA-021: raised again by the next push if still true
         ir.async_delete_issue(hass, DOMAIN, f"{key}_{entry.entry_id}")
     return True
 
@@ -605,7 +708,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await storage.Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.contract").async_remove()  # HA-021
     hass.data.get(DOMAIN, {}).get("sent", {}).pop(entry.entry_id, None)  # HA-021: the entities the last post sent
     store = storage.Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.inverter")
-    if await store.async_load() and link_inverter(hass, entry) and (remote := solax_remote(hass)):  # HA-028: only an inverter this entry reads
+    if await store.async_load() and (remote := solax_remote(hass, entry)):  # HA-028, HOME-021: only the inverter this entry reads (a granted lease drains)
         try:
             await hass.services.async_call(
                 "select", "select_option", {"entity_id": remote.mode, "option": payload.SELECT_DISABLED}, blocking=True
@@ -659,7 +762,7 @@ class Pusher:
         self.hass, self.entry = hass, entry
         self.url = f"{entry.data[CONF_URL]}/api/ha/v1/states"
         self.headers = {"Authorization": f"Bearer {entry.data[CONF_TOKEN]}"}
-        self.busy = self.stopped = self.warned = False
+        self.busy = self.stopped = self.warned = self.unloaded = False
         self.states_off = False  # HA-012: set by a 422 on a post with binary sensors or people; kept until the entry reloads
         self.heat_off = False  # HA-013: the same for heat pumps and boilers, on its own, so a refused heat item never silences the others
         self.wallboxes_off = False  # WALLBOX-005: the same for the Other wallbox, on its own
@@ -720,6 +823,15 @@ class Pusher:
         the caps or the byte budget (the first ones by entity id are sent)."""
         devices = bool(self.entry.options.get(CONF_DEVICES))
         elsewhere = bool(self.entry.options.get(CONF_WALLBOX)) and not oldest_entry(self.hass, self.entry) and charger_hub(self.hass) is not None
+        # HOME-002: one issue per duplicate this entry ticked (at most TWICE_MAX, the next ones follow); posting stays as it is (docs/59 §7.2)
+        # ponytail: recomputed every tick (one registry pass per sibling's devices); cache on the siblings' options if 10-entry installs show cost
+        twice = ticked_twice(self.hass, self.entry)
+        for n in range(TWICE_MAX):
+            if n < len(twice):
+                ir.async_create_issue(self.hass, DOMAIN, f"{ISSUE_TWICE}_{n}_{self.entry.entry_id}", is_fixable=False, severity=ir.IssueSeverity.WARNING,
+                                      translation_key=ISSUE_TWICE, translation_placeholders={"device": twice[n]})
+            else:
+                ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_TWICE}_{n}_{self.entry.entry_id}")
         for key, raised in ((ISSUE_OLD, devices and self.answered and not self.v2), (ISSUE_TRIM, devices and self.trimmed), (ISSUE_WALLBOX, elsewhere)):
             if raised:
                 ir.async_create_issue(self.hass, DOMAIN, f"{key}_{self.entry.entry_id}", is_fixable=False, severity=ir.IssueSeverity.WARNING, translation_key=key)
@@ -756,7 +868,7 @@ class Pusher:
         # HA-021: at the caps a new entity never pushes out one already sent (whose binding SunnyHome would end): sent ones first (a stable sort keeps
         # the entity id order within each group), after the explicitly ticked ones
         devices = sorted(device_entities(self.hass, self.entry), key=lambda ent: ent.entity_id not in self.sent) if v2 else []
-        explicit = {eid for key in (CONF_ENTITIES, CONF_BINARY, CONF_PEOPLE, CONF_HEAT, CONF_SENSORS) for eid in self.entry.options.get(key, [])}
+        explicit = {eid for key in (*SHARE_KEYS, CONF_PEOPLE) for eid in self.entry.options.get(key, [])}
         self.trimmed = False
         body = payload.build(
             dt_util.utcnow(), serial, readings, self.entities(v2, devices, limits[0]), controllable(self.hass, self.entry),
@@ -844,12 +956,16 @@ class Pusher:
         """BAT-008 + BAT-003C: the inverter's remote mode whenever the hub has the mode sensor (option on or off), timed by the hub's
         snapshot (the newest last_reported of the profile readings and the mode sensor: solax_modbus writes a state only when it
         changes); control and the verified-key inputs only while the option is on and all four entities are there."""
-        found, device_id = solax_entities(self.hass)
+        found, device_id = solax_entities(self.hass, self.entry)
         if "sensor" not in found:
             return None
         state = self.hass.states.get(found["sensor"])
         times = [reading[3] for reading in readings or () if reading[3]] + ([state.last_reported] if state and state.last_reported else [])
-        control = bool(self.entry.options.get(CONF_INVERTER)) and len(found) == len(REMOTE_KEYS)
+        # HOME-021: control only on an open path; the mode is reported whenever this entry reads the hub, so a draining lease stays seen.
+        # PLAN-056 fix (Fable H3): on a held path the report is the owner's option, never the offer's state: an offer closed by a failed post, a
+        # restart or an options save is no "control off" (the server ends running sessions on that). Starts stay fail closed (path_open gates
+        # every apply here), and the server counts a held post's control only while it offers the path (HomeAssistantIngest.controlPath).
+        control = bool(self.entry.options.get(CONF_INVERTER)) and len(found) == len(REMOTE_KEYS) and (path_open(self.hass, self.entry) or path_held(self.hass, self.entry))
         if not control:
             return payload.remote_report(False, state.state if state else None, max(times, default=None), None, None, None,
                                          payload.remote_recovery(None, state.last_reported if state else None))
@@ -861,7 +977,7 @@ class Pusher:
         return payload.remote_report(
             True, state.state if state else None, max(times, default=None), plugin,
             device.model if device else None, device.sw_version if device else None,
-            payload.remote_recovery(solax_physical(self.hass), state.last_reported if state else None),
+            payload.remote_recovery(solax_physical(self.hass, self.entry), state.last_reported if state else None),
         )
 
     def device_of(self, ent: er.RegistryEntry, v2: bool = False) -> tuple[str | None, str | None, str | None, str | None]:
@@ -1039,6 +1155,17 @@ class Pusher:
                 readings.append((key, state.attributes.get("unit_of_measurement"), state.state, state.last_reported))
         return serial, readings
 
+    def unload(self) -> None:
+        """HOME-021: the offer goes with the run; a post still in flight writes none after this (one place, so no gap between the two)."""
+        self.unloaded = True
+        self.hass.data.get(DOMAIN, {}).get("control_path", {}).pop(self.entry.entry_id, None)
+
+    def offer(self, offered: bool) -> None:
+        """HOME-021: the newest answer's offer of a held path (fail closed: no key, no path, and a post without a 200 closes it until the next
+        offer); never written after unload, so a post still in flight cannot reopen a reloaded entry's path."""
+        if not self.unloaded:
+            self.hass.data.setdefault(DOMAIN, {}).setdefault("control_path", {})[self.entry.entry_id] = offered
+
     async def post(self, body: dict, v2: bool = False) -> None:
         """Never logs the token, payload values or device names; only counts. HA-021: a 0.20.0-shape post (v2) goes gzip-compressed (unless caps_off),
         with its own Content-Encoding and Content-Type and within the byte budget; every 200 tells whether SunnyHome takes that shape ("contract":2)."""
@@ -1050,6 +1177,8 @@ class Pusher:
             request = {"data": data, "headers": {**self.headers, "Content-Encoding": "gzip", "Content-Type": "application/json"}}
         else:
             request = {"json": body, "headers": self.headers}
+        if held := path_held(self.hass, self.entry):  # HOME-021 (D20): asked on every post (a hub added or removed needs no reload), never put in self.headers
+            request["headers"] = {**request["headers"], CONTROL_PATH: CONTROL_PATH_HELD}
         try:
             async with async_get_clientsession(self.hass).post(self.url, timeout=aiohttp.ClientTimeout(total=10), **request) as resp:
                 status = resp.status
@@ -1062,6 +1191,7 @@ class Pusher:
                     await self.remember(self.contract)
                     timings = answer.get("settingsControl") if isinstance(answer, dict) else None  # DEYE-013: the core's timings, or none
                     self.hass.data.setdefault(DOMAIN, {}).setdefault("settings_timings", {})[self.entry.entry_id] = timings if settings_runner.valid_timings(timings) else None
+                    self.offer(held and isinstance(answer, dict) and answer.get("controlPath") == 1)  # HOME-021: a path not held is never offered
                     if isinstance(answer, dict) and answer.get("history") == 1 and self.history is not None:  # PAR-019: SunnyHome takes the history
                         self.history.start()
                     if not self.contract:  # an old (rolled back) server explains the refusals: a re-deploy's contract switches back without a reload
@@ -1076,6 +1206,8 @@ class Pusher:
                     )
         except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.debug("Post failed: %s", type(err).__name__)
+        if status != 200:
+            self.offer(False)
         if status == 200:
             self.delay, self.retry_at = 0, 0.0
         elif status == 401:
@@ -1270,10 +1402,14 @@ class CommandRunner:
         # BAT-008: the inverter lease has its own store; the hub lock is shared by all entries and kept across reloads.
         self.inverter_store = storage.Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.inverter")
         self.inverter = payload.Inverter(
-            shared["locks"].setdefault(SOLAX, asyncio.Lock()), lambda: solax_remote(hass) if link_inverter(hass, entry) else None,  # HA-027 review P2-3: never for an entry that reads no inverter
+            # HA-027 review P2-3: never for an entry that reads no inverter; HOME-021: the lock of the hub it reads (one inverter is read by one entry,
+            # so two inverters never wait for each other), its entities (a granted lease drains), starts only while path_open
+            shared["locks"].setdefault(f"{SOLAX}:{found[1].entry_id}" if (found := link_inverter(hass, entry)) else SOLAX, asyncio.Lock()),
+            lambda: solax_remote(hass, entry),
             lambda: bool(entry.options.get(CONF_INVERTER)), self.raw_state, self.dispatch, self.save_inverter,
             lambda command, outcome, reason: self.report(command, outcome, reason, None),
-            reported=self.last_reported, identity=lambda: solax_physical(hass), attribute=self.raw_attribute, limit_entities=lambda: solax_limit(hass) if link_inverter(hass, entry) else None,
+            reported=self.last_reported, identity=lambda: solax_physical(hass, entry), attribute=self.raw_attribute, limit_entities=lambda: solax_limit(hass, entry),
+            path=lambda: path_open(hass, entry),
         )
         # EV-004: the wallbox lease has its own store and lock; the echoes (the select's last_reported of SunnyHome's own write) are shared
         # with the pusher, which withholds the work mode until a real poll.

@@ -1,0 +1,65 @@
+{
+ "generated": "tools/generate-sources.mjs from integration-contracts/sources.json and backend/src/main/resources/inverter-settings/profiles; do not edit",
+ "profiles": [
+  {
+   "source": "homeassistant",
+   "id": "solax_modbus",
+   "manufacturer": "solax",
+   "ownPlant": false,
+   "strict": false,
+   "cloudSource": "solax",
+   "defaultForUnnamed": true,
+   "control": true
+  },
+  {
+   "source": "homeassistant",
+   "id": "goodwe",
+   "manufacturer": "goodwe",
+   "ownPlant": true,
+   "strict": false,
+   "cloudSource": null,
+   "defaultForUnnamed": false,
+   "control": false
+  },
+  {
+   "source": "homeassistant",
+   "id": "solarman",
+   "manufacturer": "deye",
+   "ownPlant": true,
+   "strict": true,
+   "cloudSource": "deyecloud",
+   "defaultForUnnamed": false,
+   "control": false
+  },
+  {
+   "source": "homeassistant",
+   "id": "solax_modbus_growatt",
+   "manufacturer": "growatt",
+   "ownPlant": true,
+   "strict": true,
+   "cloudSource": null,
+   "defaultForUnnamed": false,
+   "control": false
+  },
+  {
+   "source": "homeassistant",
+   "id": "solax_modbus_solis",
+   "manufacturer": "solis",
+   "ownPlant": true,
+   "strict": true,
+   "cloudSource": null,
+   "defaultForUnnamed": false,
+   "control": false
+  },
+  {
+   "source": "homeassistant",
+   "id": "solax_modbus_sofar",
+   "manufacturer": "sofar",
+   "ownPlant": true,
+   "strict": true,
+   "cloudSource": null,
+   "defaultForUnnamed": false,
+   "control": false
+  }
+ ]
+}
