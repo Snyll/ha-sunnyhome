@@ -946,7 +946,7 @@ async def _wait_inflight(eid: str, env: Env) -> tuple[str, str | None, bool] | N
     return None
 
 
-async def execute(cmd: Command, until: float, env: Env) -> tuple[str, str | None, bool]:
+async def execute(cmd: Command, until: float, env: Env, lease: "Lease | None" = None) -> tuple[str, str | None, bool]:
     """Run one command; (outcome, reason, assumedState) of the result.
 
     Single writer per entity across entries and reloads: the per-entity lock keeps claim order, and a
@@ -956,11 +956,14 @@ async def execute(cmd: Command, until: float, env: Env) -> tuple[str, str | None
     dispatch; lease_renew and lease_cancel call no service. RV-43: a refused command changes nothing: the entity's earlier lease stays as it was, for every entity type.
     HA-014: a leased set_temperature records a restore lease (the previous target and mode, read first, and the values it sets).
     HA-021 (§2g): so does a leased select_option, set_value, set_preset_mode or range set_temperature (per key: option, value, preset, low and high).
+    lease: a lease end's own off passes the lease it ends; refused (lease_changed) when that lease was replaced or cancelled while it waited.
     """
     eid = cmd.entity_id
     async with env.locks.setdefault(eid, asyncio.Lock()):
         if busy := await _wait_inflight(eid, env):
             return busy
+        if lease is not None and env.leases is not None and env.leases.items.get(eid) is not lease:
+            return "failed", "lease_changed", False
         if cmd.action in ("lease_renew", "lease_cancel"):
             return await _lease_command(cmd, until, env)
         leased = cmd.lease_s is not None and env.leases is not None

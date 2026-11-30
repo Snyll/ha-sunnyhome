@@ -1531,6 +1531,8 @@ class CommandRunner:
         try:
             now = time.time()
             for eid, lease in self.leases.due(now):
+                if self.leases.items.get(eid) is not lease:
+                    continue  # replaced or ended while an earlier entity's check awaited: the snapshot is stale
                 env = self.env
                 if eid not in controllable(self.hass, self.entry):
                     if not role_only(self.hass, self.entry, eid):  # the user took the device out of SunnyHome's hands: left as it is
@@ -1561,11 +1563,13 @@ class CommandRunner:
                 if time.monotonic() < self.off_sent.get(eid, -LEASE_OFF_RETRY_S) + LEASE_OFF_RETRY_S:
                     continue  # an off is on its way or was just not confirmed: wait for the readback
                 off = payload.Command(str(uuid.uuid4()), eid, "off", None, payload.TTL_MAX_MS)
-                outcome = (await payload.execute(off, time.monotonic() + payload.TTL_MAX_MS / 1000, env))[0]
+                outcome, reason, _ = await payload.execute(off, time.monotonic() + payload.TTL_MAX_MS / 1000, env, lease)  # checked again under the entity lock
                 if outcome == "done":
                     await self._drop(eid, lease, "lease_ended", "restart" if eid in self.restarted else None)
+                elif reason == "lease_changed":
+                    continue  # replaced (or ended) while the off waited for the lock: the new lease is not ours to end
                 else:  # execute ended the lease at its dispatch: put it back until the device is seen off
-                    self.leases.items[eid] = lease
+                    self.leases.items.setdefault(eid, lease)  # never over a lease granted since
                     await self.save()
                     self.off_sent[eid] = time.monotonic()
         finally:
@@ -1602,7 +1606,8 @@ class CommandRunner:
             await payload.restore(eid, lease, env)
 
     async def _drop(self, eid: str, lease: payload.Lease, outcome: str, reason: str | None) -> None:
-        self.leases.cancel(eid)
+        if self.leases.items.get(eid) is lease:  # never a lease granted since
+            self.leases.cancel(eid)
         await self.save()
         self.off_sent.pop(eid, None)
         self.restarted.discard(eid)
