@@ -5,8 +5,7 @@
   "controlKeyPrefix": "ha-solax-modbus",
   "exportLimitControl": {
     "minW": 0,
-    "maxW": 6000,
-    "stepW": 100,
+    "stepW": 1,
     "entity": "number.export_control_user_limit",
     "unlock": { "entity": "select.lock_state", "option": "Unlocked" },
     "asleep": { "entity": "sensor.run_mode", "states": ["Idle Mode"] }

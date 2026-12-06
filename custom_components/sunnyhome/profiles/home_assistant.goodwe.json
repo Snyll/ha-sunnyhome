@@ -1,0 +1,75 @@
+{
+  "contract": "inverter-settings-v1",
+  "profile": "home_assistant.goodwe",
+  "source": "home_assistant",
+  "row": "goodwe",
+  "vendor": "goodwe",
+  "cardNeedsValues": true,
+  "note": "GWCTL-002 (docs/58-goodwe-inverter-control.md sections 3 and 5.1): a GoodWe hybrid through Home Assistant's core goodwe integration (select.py, number.py read 2026-11-25), read through its entities and, with the settings-control switch, written through them. entity: <domain>.<key> of the unique id goodwe-<key>-<serial> (uniqueId below; the serial is the device identifier, never the entity name). unit: the unit the entity must show for the mapping to hold (a GoodWe whose export limit entity is in % is neither read nor written as W). complement: the catalog value is that number minus the entity's (the entity shows the on-grid depth of discharge, the catalog keeps the lowest charge battery_min_soc, so depth 0 = lowest charge 100 %: the battery holds). values: option -> catalog code (eco_charge and eco_discharge have no catalog code and read as unknown). row: the Home Assistant inverter row whose posts carry these settings; vendor goodwe turns the Settings card on once this source stored a value (cardNeedsValues). settingsControl is the write binding of the family goodwe_et: per role its transport block (entities: the role's entity and unit above, the range in catalog units and the step the device takes; the integration's setter drops the fraction of a current, so its step is 1 A); the entity transport writes through number.set_value and reads fresh through homeassistant.update_entity, one entity per call (a read counts only when the entity's last_reported moved). neverTouched: the GoodWe settings no binding may reach (doc 58 section 3: the operation mode select, whose service also writes two undocumented registers (the call itself is a raw write in raw-writes.json), the off-grid depth of discharge, the clock and the rest). backupLoad: the backup port readings (any above 0, or one missing, refuses applies, D3). No clock and no model key: the family has no program. Every mapping is unverified until GWCTL-006 (the tester check).",
+  "staleSeconds": 300,
+  "settings": {
+    "work_mode": {
+      "entity": "select.operation_mode",
+      "values": {
+        "general": "self_use",
+        "off_grid": "off_grid",
+        "backup": "backup",
+        "eco": "tou",
+        "peak_shaving": "peak_shaving"
+      },
+      "unverified": true
+    },
+    "export_limit": {
+      "entity": "number.grid_export_limit",
+      "unit": "W",
+      "unverified": true
+    },
+    "battery_min_soc": {
+      "entity": "number.battery_discharge_depth",
+      "unit": "%",
+      "complement": 100,
+      "unverified": true
+    },
+    "battery_charge_max_current": {
+      "entity": "number.battery_charge_current",
+      "unit": "A",
+      "unverified": true
+    }
+  },
+  "settingsControl": {
+    "family": "goodwe_et",
+    "readback": "homeassistant.update_entity",
+    "uniqueId": "goodwe-{key}-{serial}",
+    "backupLoad": [
+      "sensor.backup_p1",
+      "sensor.backup_p2",
+      "sensor.backup_p3"
+    ],
+    "neverTouched": [
+      "operation_mode",
+      "battery_discharge_depth_offline",
+      "backup_supply",
+      "cold_start",
+      "battery_charge_voltage",
+      "battery_discharge_voltage",
+      "time"
+    ],
+    "entities": {
+      "export_limit": {
+        "min": 0,
+        "max": 30000,
+        "step": 100
+      },
+      "battery_min_soc": {
+        "min": 1,
+        "max": 100,
+        "step": 1
+      },
+      "battery_charge_max_current": {
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  }
+}

@@ -169,11 +169,16 @@ class SettingsRunner:
             if key not in b.settings:
                 return None
             domain_name = b.settings[key]["entity"].split(".", 1)[0]
-            return registry.async_get_entity_id(domain_name, domain, b.unique_id(inv_entry.entry_id, key))
+            return registry.async_get_entity_id(domain_name, domain, b.unique_id(inv_entry.entry_id, key, serial))
 
         def state(entity_id: str) -> str | None:
             s = self.hass.states.get(entity_id)
             return None if s is None else s.state
+
+        def info(entity_id: str) -> tuple:
+            """GWCTL-003: (state, attributes, last_reported) for the entity transport's fresh read."""
+            s = self.hass.states.get(entity_id)
+            return (None, {}, None) if s is None else (s.state, dict(s.attributes), s.last_reported.timestamp())
 
         def call(domain_name: str, service: str, data: dict):
             """Raises before any frame (the allow-list, a missing service): the write is not_sent; anything later is unknown."""
@@ -182,9 +187,9 @@ class SettingsRunner:
             if not self.hass.services.has_service(domain_name, service):
                 raise LookupError(f"{domain_name}.{service}")
             return self.hass.services.async_call(domain_name, service, data, blocking=True,
-                                                 return_response=(domain_name, service) == b.readback)
+                                                 return_response=(domain_name, service) == b.readback and b.answers)  # GWCTL-003: update_entity answers nothing
 
-        io = settingsctl.Io(b, call, state, entity, lambda: device_id)
+        io = settingsctl.make_io(b, call, state, entity, lambda: device_id, info)
         ctl = settingsctl.Controller(b, io, time.time)
         ctl.serial, ctl.hub = serial, inv_entry.entry_id  # the store key and the inverter entry the mirror records (C1, C4)
         io.before_write = lambda: self.save(ctl)  # DEYE-030 (C3): the snapshot and the armed state are stored before the first frame
@@ -198,9 +203,7 @@ class SettingsRunner:
         named = (b.control.get("clock") or {}).get("entity")
         if not named:
             return "clock_unknown"
-        key_domain, key = named.split(".", 1)
-        entity = er.async_get(self.hass).async_get_entity_id(key_domain, inv_entry.domain, b.control["uniqueId"].format(
-            entry=inv_entry.entry_id.lower(), key=key, platform=key_domain))
+        entity = er.async_get(self.hass).async_get_entity_id(named.split(".", 1)[0], inv_entry.domain, b.named_unique_id(inv_entry.entry_id, named, self._serial))
         s = self.hass.states.get(entity) if entity else None
         offset = (self.timings() or {}).get("clockOffsetMs")
         zone = (self.ctl.d or {}).get("zone") if self.ctl else self.zone
@@ -234,19 +237,23 @@ class SettingsRunner:
         """True: loads (the answer, or a reading above 0); False: none; None: the reading is missing or unreadable."""
         if not no_backup(self.entry.options):
             return True
-        named = ctl.b.control.get("backupLoad", {}).get(ctl.io.definition)
-        if not named:
+        listed = ctl.b.control.get("backupLoad")
+        named = listed.get(ctl.io.definition) if isinstance(listed, dict) else listed  # GWCTL-003: per definition, or one list for every one
+        names = [named] if isinstance(named, str) else list(named or [])
+        if not names:
             return False
-        key_domain, key = named.split(".", 1)
         found = self.inverter()
-        entity = er.async_get(self.hass).async_get_entity_id(key_domain, found[0], ctl.b.control["uniqueId"].format(
-            entry=found[1].entry_id.lower(), key=key, platform=key_domain)) if found else None
-        s = self.hass.states.get(entity) if entity else None
-        try:
-            value = float(s.state) if s is not None else math.nan
-        except ValueError:
-            value = math.nan  # DEYE-030 (Low): unavailable or unknown is not "no load"
-        return None if math.isnan(value) else value > 0  # re-review N6: nan is no "no load" either
+        values = []
+        for name in names:
+            entity = er.async_get(self.hass).async_get_entity_id(name.split(".", 1)[0], found[0], ctl.b.named_unique_id(found[1].entry_id, name, found[2])) if found else None
+            s = self.hass.states.get(entity) if entity else None
+            try:
+                values.append(float(s.state) if s is not None else math.nan)
+            except ValueError:
+                values.append(math.nan)  # DEYE-030 (Low): unavailable or unknown is not "no load"
+        if any(not math.isnan(v) and v > 0 for v in values):
+            return True  # GWCTL-003: a load on any backup reading
+        return None if any(math.isnan(v) for v in values) else False  # re-review N6: nan is no "no load" either
 
     # ---- ops ----
     async def execute(self, item: dict) -> tuple[str, str | None]:
@@ -361,6 +368,8 @@ class SettingsRunner:
         if self.backup_loads(ctl):
             return "failed", "backup_loads"
         targets, duration, program = item.get("targets"), item.get("durationS"), item.get("program")
+        if program is not None and not ctl.b.slot_roles:
+            return "failed", "schedule_required"  # GWCTL-003: a family without a program takes no window and no day's program
         ctl.device(ctl.serial, timings, self.zone)
         if schedule and isinstance(program, dict) and isinstance(program.get("day"), str) and isinstance(program.get("slots"), list):
             reason, _ = await ctl.schedule(program["day"], program["slots"])  # unit 6 sends it (TASK-432); tested with fake ops here

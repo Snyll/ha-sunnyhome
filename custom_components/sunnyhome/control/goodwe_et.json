@@ -1,0 +1,81 @@
+{
+  "contract": "inverter-settings-v1",
+  "family": "goodwe_et",
+  "note": "GWCTL-002 (docs/58-goodwe-inverter-control.md sections 3 and 4): the GoodWe hybrid (ET/EH/BT/BH) control family, transport-free, so the Home Assistant path and a later GoodWe cloud path bind the same file. program false: a lease-only family (no Time of Use program; the eco groups and charge at P W come with GWCTL-004), so its capabilities are the write budget and the SOC floor only, and every form ends lease (restored by the lease holder). Roles are catalog keys by meaning: battery_min_soc is the on-grid lowest charge (100 holds the battery; GoodWe shows it as a depth of discharge, the profile converts; the off-grid one is never written), battery_charge_max_current the charge current (shared on-grid and off-grid, so hold also stops charging during an outage, doc 58 section 8). registers: the budget groups (one setting each here), 10 writes per group per day (G4). No charge, charge_to_soc or discharge (G1). Every role is unverified until GWCTL-006.",
+  "program": false,
+  "capabilities": {
+    "writeBudgetPerRegisterPerDay": 10,
+    "socFloor": 10
+  },
+  "registers": {
+    "export_limit": {
+      "class": "global",
+      "keys": [
+        "export_limit"
+      ]
+    },
+    "battery_min_soc": {
+      "class": "global",
+      "keys": [
+        "battery_min_soc"
+      ]
+    },
+    "battery_charge_max_current": {
+      "class": "global",
+      "keys": [
+        "battery_charge_max_current"
+      ]
+    }
+  },
+  "functionIntents": [
+    "export_limit"
+  ],
+  "intents": {
+    "no_discharge": [
+      {
+        "end": "lease",
+        "roles": {
+          "battery_min_soc": {
+            "const": 100
+          }
+        }
+      }
+    ],
+    "hold": [
+      {
+        "end": "lease",
+        "roles": {
+          "battery_min_soc": {
+            "const": 100
+          },
+          "battery_charge_max_current": {
+            "const": 0
+          }
+        }
+      }
+    ],
+    "charge_hold": [
+      {
+        "end": "lease",
+        "roles": {
+          "battery_min_soc": {
+            "const": 100
+          },
+          "battery_charge_max_current": {
+            "const": 0
+          }
+        }
+      }
+    ],
+    "export_limit": [
+      {
+        "end": "lease",
+        "roles": {
+          "export_limit": {
+            "from": "limitW"
+          }
+        }
+      }
+    ]
+  }
+}

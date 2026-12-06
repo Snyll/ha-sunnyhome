@@ -52,6 +52,12 @@ class Binding:
         self.stale_s = int(profile.get("staleSeconds", 0))  # TASK-1099: the oldest a polled reading (the clock entity) may be
         self.register_of = {k: name for name, reg in family["registers"].items() for k in reg["keys"]}
         self.readback = tuple(self.control["readback"].split(".", 1))
+        # GWCTL-003 (docs/58 section 5.3): the per-key transports of the binding (the server's PER_KEY_TRANSPORTS): a role in "entities" is
+        # written through its own entity and read fresh by the readback service (homeassistant.update_entity, which answers nothing); without
+        # one the binding is a register binding, read through the profile's register read service, which answers the values
+        self.entities: dict[str, dict] = self.control.get("entities", {})
+        self.transport = "entities" if self.entities else "registers"
+        self.answers = self.transport == "registers"  # ponytail: one transport per binding; GWCTL-004's library keys make it per key
         # TASK-1099 (docs/28 section 7): the program scope, from the family (slot roles and the days key); every other role is a lease role
         self.slot_roles: list[dict] = family.get("slotRoles", [])
         self.days_key: str | None = family.get("touDays")
@@ -99,7 +105,7 @@ class Binding:
         return next(v for v, d in self.day_values.items() if not d)
 
     def reg(self, definition: str, key: str) -> dict | None:
-        return self.control["registers"].get(definition, {}).get(key)
+        return self.control.get("registers", {}).get(definition, {}).get(key)
 
     @staticmethod
     def _per(value, variant):
@@ -121,7 +127,10 @@ class Binding:
 
     def encodable(self, definition: str | None, variant: str | None, key: str, value: object) -> bool:
         """DEYE-030 (C8): whether a catalog value has a register value (a raw code, a valid hh:mm, or a number on the variant's scale within
-        its range), so a value the register cannot hold is refused before any write, never after a day-off step."""
+        its range), so a value the register cannot hold is refused before any write, never after a day-off step. GWCTL-003: an entity-bound role
+        holds a select option of its mapping, or a number within its block's range on its step."""
+        if key in self.entities:
+            return self._entity_value(key, value)
         reg = self.reg(definition, key) if definition else None
         if reg is None or not isinstance(value, str):
             return False
@@ -140,6 +149,21 @@ class Binding:
         low, high = self._per(reg.get("min"), variant), self._per(reg.get("max"), variant)
         return steps == int(steps) and not (low is not None and number < low or high is not None and number > high)
 
+    def _entity_value(self, key: str, value: object) -> bool:
+        block, mapping = self.entities[key], self.settings[key]
+        if not isinstance(value, str):
+            return False
+        if "values" in mapping:
+            return value in mapping["values"].values()
+        try:
+            number = float(value)
+        except ValueError:
+            return False
+        if not math.isfinite(number) or number < block["min"] or number > block["max"]:
+            return False
+        steps = (number - block["min"]) / block["step"]
+        return abs(steps - round(steps)) < 1e-9
+
     def polled(self, key: str, state: str | None) -> str | None:
         """The catalog value the polled entity shows, as canonical text."""
         if state is None or state in ("unavailable", "unknown"):
@@ -152,10 +176,22 @@ class Binding:
         if domain == "time":
             return state[:5]
         try:
-            number = float(state)
+            number = self.complement(key, float(state))
         except ValueError:
             return None
         return str(int(number)) if number.is_integer() else str(number)
+
+    def unit_holds(self, key: str, attributes: dict) -> bool:
+        """GWCTL-003 (Fable review H1): the one unit rule: a mapping that names a unit holds only while its entity shows that unit (GoodWe's
+        export limit is W or %); a mapping without one holds always. setting_states and EntityIo.read both ask this."""
+        unit = self.settings[key].get("unit")
+        return unit is None or unit == attributes.get("unit_of_measurement")
+
+    def complement(self, key: str, number: float) -> float:
+        """GWCTL-003: a mapping's complement turns the entity's number into the catalog's and back (GoodWe shows the depth of discharge, the
+        catalog keeps the lowest charge: 100 - x either way); the backend's HomeAssistantSettings.number reads the same field."""
+        c = self.settings[key].get("complement")
+        return number if c is None else c - number
 
     def call(self, key: str, entity: str, value: str) -> tuple[str, str, dict] | None:
         """The one entity service that writes the catalog value (None: the value has no option)."""
@@ -167,12 +203,17 @@ class Binding:
             return ("switch", "turn_on" if value == "true" else "turn_off", {"entity_id": entity})
         if domain == "time":
             return ("time", "set_value", {"entity_id": entity, "time": f"{value}:00"})
-        number = float(value)
+        number = self.complement(key, float(value))
         return ("number", "set_value", {"entity_id": entity, "value": int(number) if number.is_integer() else number})
 
-    def unique_id(self, entry_id: str, key: str) -> str:
-        domain, name = self.settings[key]["entity"].split(".", 1)
-        return self.control["uniqueId"].format(entry=entry_id.lower(), key=name, platform=domain)
+    def unique_id(self, entry_id: str, key: str, serial: str | None = None) -> str:
+        return self.named_unique_id(entry_id, self.settings[key]["entity"], serial)
+
+    def named_unique_id(self, entry_id: str, named: str, serial: str | None = None) -> str:
+        """GWCTL-003: the unique id of a profile entity name (<domain>.<key>), by the profile's pattern: {entry} the inverter entry id, {key},
+        {platform} the domain, {serial} the inverter's serial (GoodWe's ids carry it). The one place a pattern is filled."""
+        domain, name = named.split(".", 1)
+        return self.control["uniqueId"].format(entry=entry_id.lower(), key=name, platform=domain, serial=serial or "")
 
 
 def bindings() -> dict[str, Binding]:
@@ -300,6 +341,77 @@ class Io:
             read = await self.read([key])
             out[key] = Written("verified", read[key].value) if key in read and read[key].value is not None else Written("unknown", None)
         return out
+
+
+class EntityIo(Io):
+    """GWCTL-003 (docs/58 section 5.1): the entity transport. A role is written through its own entity (the same four services) and read fresh
+    through the profile's readback service on its entity (homeassistant.update_entity, which re-reads the device). Home Assistant logs and
+    swallows a failing update and keeps showing the value it last wrote, so a read counts only when the entity's last_reported moved across the
+    call (taken right before it, after any write's echo); an entity that shows another unit than its mapping's is read as invalid (150 W on a %
+    export entity would be 150 %). One entity per call, so one failing entity never hides the others. A value outside the entity's own min and max
+    is never sent (Home Assistant would refuse it after the call started). No register read.
+    info(entity): (state, attributes, last_reported as a timestamp), (None, {}, None) when the entity has no state."""
+
+    def __init__(self, binding: Binding, call: Callable[[str, str, dict], Awaitable], state: Callable[[str], str | None],
+                 entity: Callable[[str], str | None], info: Callable[[str], tuple]) -> None:
+        super().__init__(binding, call, state, entity, lambda: None)
+        self.info = info
+
+    async def detect(self, option: str | None = None) -> str | None:
+        """The definition is the transport's own name once one bound entity is in the registry; else entities_missing."""
+        if not any(self.entity(k) for k in self.b.entities):
+            return "entities_missing"
+        self.definition, self.variant = self.b.transport, None
+        return None
+
+    async def read(self, keys) -> dict[str, Read]:
+        out = {}
+        for k in keys:
+            e = self.entity(k) if k in self.b.entities else None
+            if e is None:
+                continue
+            before = self.info(e)[2]
+            try:
+                await asyncio.wait_for(self._call(*self.b.readback, {"entity_id": e}), CALL_S)
+            except Exception:  # noqa: BLE001 - unreachable: nothing was read
+                continue
+            state, attributes, reported = self.info(e)
+            if reported is None or before is not None and reported <= before:
+                continue  # not re-read (a failed update keeps the last written value on display): nothing read
+            if state is None or state in ("unavailable", "unknown"):
+                continue  # Fable review H2: an entity going away (its integration reloading) is nothing read, never an owner change
+            if not self.b.unit_holds(k, attributes):
+                out[k] = Read(None, False)
+                continue
+            value = self.b.polled(k, state)
+            out[k] = Read(value, value is not None)
+        return out
+
+    async def write(self, values: dict[str, str]) -> dict[str, Written]:
+        """Values the entity itself would refuse (outside its own min and max, in its own units) are not sent; the rest as every transport."""
+        out, sent = {}, {}
+        for k, v in values.items():
+            if k not in self.b.entities:
+                out[k] = Written("not_sent", None)  # a second guard: only an entity-bound role of the binding is ever written
+                continue
+            e = self.entity(k)
+            attributes = self.info(e)[1] if e else {}
+            try:
+                number = self.b.complement(k, float(v)) if "values" not in self.b.settings[k] else None
+            except ValueError:
+                number = None
+            low, high = attributes.get("min"), attributes.get("max")
+            if number is not None and (isinstance(low, (int, float)) and number < low or isinstance(high, (int, float)) and number > high):
+                out[k] = Written("not_sent", None)
+            else:
+                sent[k] = v
+        return {**out, **(await super().write(sent) if sent else {})}
+
+
+def make_io(binding: Binding, call: Callable[[str, str, dict], Awaitable], state: Callable[[str], str | None], entity: Callable[[str], str | None],
+            device: Callable[[], str | None], info: Callable[[str], tuple]) -> Io:
+    """The I/O of a binding's transport (GWCTL-003): the entity transport, or the register transport."""
+    return EntityIo(binding, call, state, entity, info) if binding.transport == "entities" else Io(binding, call, state, entity, device)
 
 
 # ---- the mirror ----

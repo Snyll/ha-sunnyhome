@@ -14,7 +14,8 @@ BAT-003C: the hub's remote mode (sensor modbus_power_control) is a reading and i
 ISET-004 (0.5.0): the state of the hub's setting entities named by its integration's mapping profile (payload.SETTINGS_ENTITIES) is
 sent too; it is only read, never set.
 GW-002 (0.7.0): the single inverter integration entry may instead be the core goodwe integration; its profile sensors
-(payload.GOODWE_KEYS) and serial are posted as "inverter". GoodWe has no remote control and no settings here.
+(payload.GOODWE_KEYS) and serial are posted as "inverter". GoodWe has no remote control here (GWCTL-003, 0.36.0: its settings
+are read and, with the settings-control switch, written by the settings runner through its own entities).
 HA-008 (0.7.3): the solax_modbus hub's plugin and its inverter device's manufacturer ride in "solax"; the serial is the inverter
 device's.
 SMB-004 (0.8.0): a Growatt, Solis or Sofar hub of solax_modbus sends its brand's sensors (payload.BRAND_KEYS); a Growatt hub's
@@ -877,11 +878,14 @@ class Pusher:
         )
         if body.get("inverter") is not None and settings_timings(self.hass, self.entry) is not None and (b := settings_runner.binding_of(domain)) is not None:
             # DEYE-013: only to a SunnyHome whose answer carried "settingsControl" (an older one refuses unknown inverter keys and the whole post)
-            if (states := self.setting_states(hub, b)) is not None:
+            if (states := self.setting_states(hub, b, serial)) is not None:
                 body["inverter"]["settings"] = states
             if (control := self.hass.data.get(DOMAIN, {}).get("settings_reports", {}).get(self.entry.entry_id)) is not None \
                     and (block := control()) is not None:
-                body["inverter"]["settingsControl"] = block
+                # CHECK-016: the inverter device's model and firmware (HA's device registry), the model key a control check is confirmed by;
+                # a SunnyHome before them ignores the two fields of the block
+                device = inverter_device(self.hass, hub)
+                body["inverter"]["settingsControl"] = {**block, "model": device.model if device else None, "firmware": device.sw_version if device else None}
         rank = {ent.entity_id: -1 if ent.entity_id in explicit else n for n, ent in enumerate(devices)}  # a ticked entity is never trimmed before a device's
         self.order = sorted((item["entityId"] for key in ("entities", "sensors") for item in body.get(key) or ()), key=lambda eid: rank.get(eid, -1))
         return body
@@ -1126,13 +1130,14 @@ class Pusher:
                 readings.append((key, state.attributes.get("unit_of_measurement"), state.state, state.last_reported))
         return serial, readings
 
-    def setting_states(self, entry: ConfigEntry, b) -> dict | None:
-        """DEYE-013 (TASK-1054 criterion 2): the profile's setting entities' states, by the profile's entity names, under the profile's integration."""
+    def setting_states(self, entry: ConfigEntry, b, serial: str | None) -> dict | None:
+        """DEYE-013 (TASK-1054 criterion 2): the profile's setting entities' states, by the profile's entity names, under the profile's integration.
+        GWCTL-003: a mapping that names a unit is posted only while its entity shows that unit (GoodWe's export limit is W or %)."""
         by_id = {ent.unique_id: ent.entity_id for ent in er.async_entries_for_config_entry(er.async_get(self.hass), entry.entry_id) if not ent.disabled}
         states = {}
         for key, mapping in b.settings.items():
-            entity = by_id.get(b.unique_id(entry.entry_id, key))
-            if entity and (state := self.hass.states.get(entity)) is not None:
+            entity = by_id.get(b.unique_id(entry.entry_id, key, serial))
+            if entity and (state := self.hass.states.get(entity)) is not None and b.unit_holds(key, state.attributes):
                 states[mapping["entity"]] = state.state
         return payload.settings(b.id.split(".", 1)[1], states)
 
