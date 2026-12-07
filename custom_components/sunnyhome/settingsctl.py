@@ -18,8 +18,10 @@ import asyncio
 import json
 import logging
 import math
+import re
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Awaitable, Callable, NamedTuple
 from zoneinfo import ZoneInfo
@@ -29,6 +31,20 @@ _LOGGER = logging.getLogger(__name__)
 WRITE_SERVICES = frozenset({("number", "set_value"), ("select", "select_option"), ("switch", "turn_on"), ("switch", "turn_off"), ("time", "set_value")})
 CALL_S = 20  # the longest one entity write or read may take before its outcome is unknown
 RUN_GAP = 8  # ponytail: registers a grouped read may span between two wanted ones; tune if a logger refuses unmapped addresses
+
+
+_NUMBER = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]{1,3})?")  # the core's SettingsControl.NUMBER (ASCII digits only)
+
+
+def canonical(value: object) -> object:
+    """GWCTL-012 (H5): a role value's canonical text, as the core's SettingsControl.canonical: a number as its plain decimal without trailing
+    zeros ("100.0" is "100"), any other value as it is. The shared cases hold the two executors to it."""
+    if not isinstance(value, str) or not _NUMBER.fullmatch(value):
+        return value
+    text = format(Decimal(value), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text.lstrip("-") == "0" else text
 
 
 class Read(NamedTuple):
@@ -179,7 +195,7 @@ class Binding:
             number = self.complement(key, float(state))
         except ValueError:
             return None
-        return str(int(number)) if number.is_integer() else str(number)
+        return canonical(str(number))
 
     def unit_holds(self, key: str, attributes: dict) -> bool:
         """GWCTL-003 (Fable review H1): the one unit rule: a mapping that names a unit holds only while its entity shows that unit (GoodWe's
@@ -206,6 +222,20 @@ class Binding:
         number = self.complement(key, float(value))
         return ("number", "set_value", {"entity_id": entity, "value": int(number) if number.is_integer() else number})
 
+    def shown(self, key: str, entity: str, value: object) -> str:
+        """GWCTL-009: a catalog value as its entity shows it, for a notice the owner sets values by (GoodWe's lowest charge 10 is depth of
+        discharge 90). Through call(), the one catalog-to-entity mapping. Never raises (a notice is written after every check and op): a
+        role without a mapping, an option call() does not know, or a value that does not parse stays the catalog value; a missing one prints "–"."""
+        if value is None:
+            return "–"
+        try:
+            c = self.call(key, entity, str(value))
+        except (KeyError, ValueError, TypeError):
+            return str(value)
+        if c is None:
+            return str(value)
+        return {"turn_on": "on", "turn_off": "off"}.get(c[1]) or str(c[2].get("option", c[2].get("value", value)))
+
     def unique_id(self, entry_id: str, key: str, serial: str | None = None) -> str:
         return self.named_unique_id(entry_id, self.settings[key]["entity"], serial)
 
@@ -214,6 +244,12 @@ class Binding:
         {platform} the domain, {serial} the inverter's serial (GoodWe's ids carry it). The one place a pattern is filled."""
         domain, name = named.split(".", 1)
         return self.control["uniqueId"].format(entry=entry_id.lower(), key=name, platform=domain, serial=serial or "")
+
+
+def roles_block(mirror: dict) -> dict:
+    """The roles of a settings.control block from a mirror (the controller's own, or a stored one the runner reports as left: GWCTL-009)."""
+    return {k: {"snapshot": r.get("snapshot"), "baseline": r.get("baseline"), "held": r.get("held"), "unknown": r.get("unknown"),
+                "attempts": r.get("attempts"), "firstAttemptAt": r.get("firstAt")} for k, r in (mirror.get("roles") or {}).items()}
 
 
 def bindings() -> dict[str, Binding]:
@@ -238,8 +274,9 @@ class Io:
     """Fresh reads through the profile's read service and writes through the four entity services only."""
 
     def __init__(self, binding: Binding, call: Callable[[str, str, dict], Awaitable], state: Callable[[str], str | None],
-                 entity: Callable[[str], str | None], device: Callable[[], str | None]) -> None:
+                 entity: Callable[[str], str | None], device: Callable[[], str | None], can: Callable[[str, str], bool] | None = None) -> None:
         self.b, self._call, self.state, self.entity, self.device = binding, call, state, entity, device
+        self.can = can or (lambda domain, service: True)  # GWCTL-011 (R4): the runner's allow-list and has_service, asked before any frame
         self.definition: str | None = None
         self.variant: str | None = None
         self.before_write: Callable[[], Awaitable] | None = None  # DEYE-030 (C3): the runner saves the mirror before any frame leaves
@@ -317,12 +354,23 @@ class Io:
             out[key] = Read(value, value is not None and value == self.b.polled(key, self.state(entity)))
         return out
 
+    def refused(self, values: dict[str, str]) -> set[str]:
+        """GWCTL-011 (D2, R4): the keys a write refuses before any frame: no entity, no option, or a service that cannot be called."""
+        out = set()
+        for key, value in values.items():
+            entity = self.entity(key)
+            call = None if entity is None else self.b.call(key, entity, value)
+            if call is None or not self.can(call[0], call[1]):
+                out.add(key)
+        return out
+
     async def write(self, values: dict[str, str]) -> dict[str, Written]:
         out = {}
         if values and self.before_write is not None:
             await self.before_write()
+        refused = self.refused(values)
         for key, value in values.items():
-            entity = self.entity(key)
+            entity = None if key in refused else self.entity(key)
             call = None if entity is None else self.b.call(key, entity, value)
             if call is None:
                 out[key] = Written("not_sent", None)
@@ -353,8 +401,8 @@ class EntityIo(Io):
     info(entity): (state, attributes, last_reported as a timestamp), (None, {}, None) when the entity has no state."""
 
     def __init__(self, binding: Binding, call: Callable[[str, str, dict], Awaitable], state: Callable[[str], str | None],
-                 entity: Callable[[str], str | None], info: Callable[[str], tuple]) -> None:
-        super().__init__(binding, call, state, entity, lambda: None)
+                 entity: Callable[[str], str | None], info: Callable[[str], tuple], can: Callable[[str, str], bool] | None = None) -> None:
+        super().__init__(binding, call, state, entity, lambda: None, can)
         self.info = info
 
     async def detect(self, option: str | None = None) -> str | None:
@@ -387,12 +435,12 @@ class EntityIo(Io):
             out[k] = Read(value, value is not None)
         return out
 
-    async def write(self, values: dict[str, str]) -> dict[str, Written]:
-        """Values the entity itself would refuse (outside its own min and max, in its own units) are not sent; the rest as every transport."""
-        out, sent = {}, {}
+    def refused(self, values: dict[str, str]) -> set[str]:
+        """Also a key not bound to an entity (a second guard: only an entity-bound role of the binding is ever written) and a value the
+        entity itself would refuse (outside its own min and max, in its own units)."""
+        out = {k for k in values if k not in self.b.entities}
         for k, v in values.items():
-            if k not in self.b.entities:
-                out[k] = Written("not_sent", None)  # a second guard: only an entity-bound role of the binding is ever written
+            if k in out:
                 continue
             e = self.entity(k)
             attributes = self.info(e)[1] if e else {}
@@ -402,16 +450,21 @@ class EntityIo(Io):
                 number = None
             low, high = attributes.get("min"), attributes.get("max")
             if number is not None and (isinstance(low, (int, float)) and number < low or isinstance(high, (int, float)) and number > high):
-                out[k] = Written("not_sent", None)
-            else:
-                sent[k] = v
+                out.add(k)
+        return out | super().refused({k: v for k, v in values.items() if k not in out})
+
+    async def write(self, values: dict[str, str]) -> dict[str, Written]:
+        """Values refused before any frame are not sent; the rest as every transport."""
+        refused = self.refused(values)
+        out = {k: Written("not_sent", None) for k in refused}
+        sent = {k: v for k, v in values.items() if k not in refused}
         return {**out, **(await super().write(sent) if sent else {})}
 
 
 def make_io(binding: Binding, call: Callable[[str, str, dict], Awaitable], state: Callable[[str], str | None], entity: Callable[[str], str | None],
-            device: Callable[[], str | None], info: Callable[[str], tuple]) -> Io:
+            device: Callable[[], str | None], info: Callable[[str], tuple], can: Callable[[str, str], bool] | None = None) -> Io:
     """The I/O of a binding's transport (GWCTL-003): the entity transport, or the register transport."""
-    return EntityIo(binding, call, state, entity, info) if binding.transport == "entities" else Io(binding, call, state, entity, device)
+    return EntityIo(binding, call, state, entity, info, can) if binding.transport == "entities" else Io(binding, call, state, entity, device, can)
 
 
 # ---- the mirror ----
@@ -527,6 +580,20 @@ class Controller:
 
     def _restored(self, r: dict) -> None:
         r.update(baseline=r["snapshot"], held=False, attempts=0, firstAt=None, unknown=None)
+        r.pop("unreadAt", None)
+
+    async def _read(self, keys: list[str]) -> dict:
+        """Every fresh read of the controller (GWCTL-010): a role it returns was read, so its unread mark goes."""
+        reads = await self.io.read(keys)
+        for k in reads:
+            (self.d["roles"].get(k) or {}).pop("unreadAt", None)
+        return reads
+
+    def unread_since(self) -> float | None:
+        """GWCTL-010: since when a held role whose restore is owed could not be read (the earliest mark), or None."""
+        marks = [r["unreadAt"] for r in (self.d or {}).get("roles", {}).values()
+                 if r["held"] and r.get("unreadAt") is not None and self._owed(r)]
+        return min(marks) if marks else None
 
     def _idle(self, reason: str | None) -> None:
         """The lease is over; the device is idle only when the program holds nothing either."""
@@ -578,6 +645,7 @@ class Controller:
     # -- the core's steps (the lease scope) --
     async def apply(self, active: str, targets: dict[str, str], until: float) -> tuple[str | None, int]:
         """Opens or extends the lease; (reason, writes). Callers checked the option, the backup answer, the serial and the definition."""
+        targets = {k: canonical(v) for k, v in targets.items()}  # GWCTL-012 (H5): every compare below (delta, drift, unknown, the undo) is by value
         d = self.d
         if d["state"] == "restore_pending":
             return "restore_pending", 0
@@ -592,7 +660,7 @@ class Controller:
         modes, running, held = self.b.mode_roles, self.b.lease_roles(d.get("active")), self.held("lease")
         extra = sorted({k for k in held if k not in targets and (
             modes & set(targets) and k in modes or self._owed(roles[k]) or k in modes and k not in running)})
-        reads = await self.io.read(list(targets) + extra)
+        reads = await self._read(list(targets) + extra)
         if not all(k in reads for k in targets):
             return "unreadable", 0
         for k in list(extra):  # spent tries while the lease renews: the fresh read decides
@@ -623,6 +691,8 @@ class Controller:
             cost[self.b.register_of[k]] = cost.get(self.b.register_of[k], 0) + 1
         if any(self.used(reg) + n > self.b.capability("writeBudgetPerRegisterPerDay") for reg, n in cost.items()):
             return "budget_exhausted", 0  # the component's hard stop, applies only
+        if self.io.refused(delta):
+            return "not_sent", 0  # GWCTL-011 (D2): a target the write would refuse before any frame: nothing is written, nothing more changes
         if self._program().get("window"):  # DEYE-030 (C6): after every check that refuses, so a refusal never wrote the window's end
             await self.end_window()  # DEYE-023 pre review #6: a lease ends an open window first
             if self._program().get("window") or d["state"] == "restore_pending":
@@ -630,6 +700,9 @@ class Controller:
         restored = 0
         if extra:
             _, restored = await self._restore_keys(extra, reads)  # at the snapshot restored, the owner's value let go, else at its try times
+        # GWCTL-011: the lease and the targets' hold before this apply, for a refused apply to leave them as they were (the core's Prior)
+        prior = {"active": d.get("active"), "until": d["until"], "rebased": d.get("rebased"),
+                 "roles": {k: (roles[k]["held"], roles[k]["unknown"]) if k in roles else (False, None) for k in targets}}
         if d["state"] == "idle":
             d["instance"], d["reason"] = str(uuid.uuid4()), None
         for k in targets:
@@ -651,10 +724,13 @@ class Controller:
         if not delta:
             return None, restored
         sent, worst = restored, None
-        for k, w in (await self._write(delta)).items():
+        results = await self._write(delta)
+        for k, w in results.items():
             r = roles[k]
             if w.sent == "verified":
-                r.update(baseline=w.value, unknown=None)
+                r["baseline"] = w.value
+                if w.value == delta[k]:
+                    r["unknown"] = None  # GWCTL-011 (1.8): read back at another value, the value sent stays SunnyHome's (it may land later)
                 d["verified"] = self.wall()
                 self._count(k)
                 sent += 1
@@ -666,18 +742,46 @@ class Controller:
                 worst = "unknown"
             else:
                 worst = worst or "not_sent"
+        if any(w.sent == "not_sent" for w in results.values()) and all(
+                w.sent == "verified" and w.value == delta[k] for k, w in results.items() if w.sent != "not_sent"):
+            sent += await self._undo(results, prior)
+            return ("not_applied" if sent else "not_sent"), sent
         return worst, sent
+
+    async def _undo(self, results: dict[str, Written], prior: dict) -> int:
+        """GWCTL-011 (REVIEW-017 1.7, the core's undo): a target was not sent and every other one was verified at its target. The written
+        ones get one counted restore try, decided by their own read-back (no new read); a not-sent target gets back its hold from before;
+        the lease (until, and the mode while every role of its lease form is still held) is as it was before this apply."""
+        d, roles = self.d, self.d["roles"]
+        written = [k for k, w in results.items() if w.sent == "verified"]
+        _, n = await self._restore_keys(written, {k: Read(results[k].value, True) for k in written}) if written else (False, 0)
+        for k, w in results.items():
+            if w.sent == "not_sent":
+                held, unknown = prior["roles"][k]
+                if held:
+                    roles[k]["unknown"] = unknown
+                else:
+                    self._restored(roles[k])
+        lease = self.b.lease_roles(prior["active"])
+        d.update(active=prior["active"] if lease and all((roles.get(k) or {}).get("held") for k in lease) else None, until=prior["until"])
+        if prior["rebased"]:
+            d["rebased"] = True
+        self._settle(False)
+        return n
 
     async def _restore_keys(self, keys: list[str], reads: dict | None = None) -> tuple[bool, int]:
         """The per-role restore (the core's rule) of these held roles; (someone else changed one, writes). No state change of the device."""
         tries = self.d["timings"]["restoreTryMinutes"]
         roles, now = self.d["roles"], self.wall()
         if reads is None:
-            reads = await self.io.read(keys) if keys else {}
+            reads = await self._read(keys) if keys else {}
         changed, due = False, {}
         for k in keys:
             r = roles[k]
-            if r["attempts"] >= len(tries) or k not in reads:
+            if r["attempts"] >= len(tries):
+                continue
+            if k not in reads:  # GWCTL-010: not read, so not tried; the runner tells the owner once this lasts (unreachable)
+                r["unreadAt"] = r.get("unreadAt") or now
                 continue
             value = reads[k].value
             if value == r["snapshot"]:
@@ -748,7 +852,7 @@ class Controller:
         """The owner's program back in the day-off order: the days key off (when ours and running today), the slot roles, the days key last."""
         roles, p, days = self.d["roles"], self._program(), self.b.days_key
         keys = self.held("program")
-        reads = await self.io.read(keys)
+        reads = await self._read(keys)
         iso = self._local().isoweekday()
         if days in keys and days in reads:
             r, value = roles[days], reads[days].value
@@ -808,7 +912,7 @@ class Controller:
         roles = d["roles"]
         if d["state"] == "restore_pending":
             held = self.held()
-            reads = await self.io.read(held)
+            reads = await self._read(held)
             elsewhere = False
             for k in held:
                 if k not in reads:
@@ -822,12 +926,13 @@ class Controller:
                 self._idle(None)
                 d.pop("pendingSince", None)
                 return None, 0
-            d["reason"] = "changed_elsewhere" if elsewhere else "restore_refused"
+            if elsewhere or d["reason"] != "unreadable":  # GWCTL-010: unreadable stays until someone else's value or the refused tries
+                d["reason"] = "changed_elsewhere" if elsewhere else "restore_refused"
             return d["reason"], 0
         lease, program = self.held("lease"), self.held("program")
         p = self._program() if program else {}
         rules = self.b.family.get("programRequires", {}) if program and not p.get("ending") else {}
-        reads = await self.io.read(lease + program + [k for k in rules if k not in lease])
+        reads = await self._read(lease + program + [k for k in rules if k not in lease])
         if any(k in reads and reads[k].value in rule.get("notIn", []) and not (k in lease and self._own(roles[k], reads[k].value))
                for k, rule in rules.items()):  # DEYE-030 (Low): the lease's own value of such a role is not the owner's move
             p["failure"] = "program_unsafe"  # the owner moved to a mode under which self-use slots sell the battery: the program ends
@@ -941,7 +1046,7 @@ class Controller:
                     if not owned:
                         return None
                     top = max(owned)
-                    value = str(int(top)) if top.is_integer() else str(top)
+                    value = canonical(str(top))
                 out[key] = str(value)
         return out
 
@@ -971,7 +1076,7 @@ class Controller:
             return reason, 0
         keys = sorted(self.b.program_keys)
         rules = {} if safety else self.b.family.get("programRequires", {})
-        reads = await self.io.read(keys + [k for k in rules if k not in keys])
+        reads = await self._read(keys + [k for k in rules if k not in keys])
         if any(k not in reads for k in list(keys) + list(rules)):
             return "unreadable", 0
         if any(reads[k].value in rule.get("notIn", []) for k, rule in rules.items()):
@@ -1133,7 +1238,7 @@ class Controller:
         p, days, roles = self._program(), self.b.days_key, self.d["roles"]
         tries, now = self.d["timings"]["restoreTryMinutes"], self.wall()
         self.last_read = now
-        reads = await self.io.read([days])
+        reads = await self._read([days])
         if days not in reads:
             return None, 0  # unreachable: asked again at the held read's cadence
         if not self._own(roles[days], reads[days].value):
@@ -1168,9 +1273,19 @@ class Controller:
             return False
         for r in d["roles"].values():
             r.update(held=False, attempts=0, firstAt=None, unknown=None)
+            r.pop("unreadAt", None)
         d.pop("program", None)
         self._idle(None)
         d.pop("pendingSince", None)
+        return True
+
+    def unreachable(self) -> bool:
+        """GWCTL-010: the core's SettingsControl.unreachable (fix set 030 S4). An armed device whose lease is over and whose owed restore
+        cannot be read waits for the owner; a running lease is never ended. The runner decides when (its bound)."""
+        d = self.d
+        if d is None or d["state"] != "armed" or d["until"] is not None and self.wall() < d["until"]:
+            return False
+        d.update(state="restore_pending", pendingSince=self.wall(), reason="unreadable", active=None, until=None)
         return True
 
     def release(self, instance: str) -> bool:
@@ -1186,6 +1301,7 @@ class Controller:
         if d is None or d["instance"] != instance:
             return False
         for k, r in d["roles"].items():
+            r.pop("unreadAt", None)  # GWCTL-010: a new holder's baselines start a new episode
             if k in baselines:
                 r.update(baseline=baselines[k], held=True, unknown=None)
             else:
@@ -1257,8 +1373,7 @@ class Controller:
             "profile": d["profile"], "state": d["state"], "reason": d["reason"], "instance": d["instance"], "active": d["active"],
             "until": d["until"], "verifiedAt": d.get("verified"), "pendingSince": d.get("pendingSince"), "drift": d.get("drift") or {"day": None, "count": 0},
             "definition": self.io.definition, "variant": self.io.variant,
-            "roles": {k: {"snapshot": r["snapshot"], "baseline": r["baseline"], "held": r["held"], "unknown": r["unknown"],
-                          "attempts": r["attempts"], "firstAttemptAt": r["firstAt"]} for k, r in d["roles"].items()},
+            "roles": roles_block(d),
             "writes": d["writes"],
         }
         p = d.get("program")

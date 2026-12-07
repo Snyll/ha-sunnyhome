@@ -24,8 +24,9 @@ service for solar homes.
   off again by Home Assistant if SunnyHome stops renewing it for 15 minutes, and a temperature,
   preset, option or number a SunnyHome rule changed is put back, unless you changed it by hand.
 - **Outbound only.** Home Assistant connects out to SunnyHome over HTTPS; nothing is opened to the
-  internet and no Home Assistant credentials are shared. Inverter settings are read; they change only through the two options below.
+  internet and no Home Assistant credentials are shared. Inverter settings are read; they change only through the three options below.
 - **Battery and wallbox control only if you switch it on**: with the Inverter control option SunnyHome may set the battery mode of a SolaX inverter for a limited time, and with the Wallbox control option the charger's mode and current. Both are off until you tick them.
+- **Inverter settings control only if you switch it on** (for example a GoodWe inverter): SunnyHome may hold the battery or keep it from discharging by changing lasting battery settings, such as the lowest charge, and Home Assistant puts your own values back when it stops. SunnyHome changes them only during a device check you start in SunnyHome and, once your inverter has passed that check, or you skipped it because SunnyHome already confirmed its model, while you also allow inverter control in SunnyHome. Off until you tick it.
 - **History import**: once after pairing, the inverter's history that Home Assistant keeps (5-minute values for up to 10 days, hourly sums for up to a year) is sent to SunnyHome.
 
 Requires Home Assistant 2025.1 or newer and a SunnyHome account.

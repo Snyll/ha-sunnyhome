@@ -1,0 +1,13 @@
+{
+ "generated": "tools/generate-sources.mjs from integration-contracts/device-control.json inverterQueue; do not edit",
+ "settingsOps": [
+  "restore",
+  "release",
+  "rebase",
+  "clear_restore"
+ ],
+ "applySeconds": {
+  "min": 120,
+  "max": 600
+ }
+}

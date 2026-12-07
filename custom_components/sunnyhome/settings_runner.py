@@ -11,7 +11,6 @@ from __future__ import annotations
 import copy
 import math
 import logging
-import re
 import time
 from typing import Callable
 
@@ -21,6 +20,7 @@ from homeassistant.helpers import storage
 
 from . import settingsctl
 from .const import CONF_BACKUP_LOADS, CONF_SETTINGS_CONTROL, DOMAIN
+from .payload import INVERTER_QUEUE, apply_seconds, claimed_id
 
 _LOGGER = logging.getLogger(__name__)
 STORE_KEY = f"{DOMAIN}.setting_snapshots"
@@ -29,14 +29,12 @@ ISSUE_VALUES = "settings_not_restored"  # DEYE-030: the owner's values to set by
 ISSUE_LEFT = "settings_program_left"  # DEYE-030 (C11): the owner took the program back with SunnyHome's slots in it
 # DEYE-030 re-review N3: the one table of settings ops: whether a claimed item with this op is the settings controller's (present: a
 # settings-controlled inverter is the entry). SettingsRunner handles each op in its method _op_<op>.
+# HCODE-005: the instance-bound ops are the contract's (inverter_queue.json settingsOps, the list the backend and the queue's CHECK hold).
 OPS: dict[str, Callable[[dict, bool], bool]] = {
     "apply": lambda item, present: "targets" in item or "program" in item,  # a lease apply or a window; else the timed-mode inverter's
     "schedule": lambda item, present: True,
     "exit": lambda item, present: present,
-    "restore": lambda item, present: True,
-    "release": lambda item, present: True,
-    "rebase": lambda item, present: True,
-    "clear_restore": lambda item, present: True,
+    **{op: lambda item, present: True for op in INVERTER_QUEUE["settingsOps"]},
 }
 BINDINGS = settingsctl.bindings()
 
@@ -45,7 +43,6 @@ def binding_of(integration: str | None) -> settingsctl.Binding | None:
     return BINDINGS.get(integration) if integration else None
 
 
-_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TIMING_KEYS = ("restoreTryMinutes", "graceS", "readS", "startupGraceS")
 
 
@@ -61,7 +58,7 @@ def valid_timings(value: object) -> bool:
 def settings_op(item: object, present: bool) -> str | None:
     """The command id when the claimed item is a settings op (one carrying targets, an instance-bound op, or an exit while a settings-controlled
     inverter is the entry); None for anything else (the timed-mode inverter path takes it)."""
-    if not isinstance(item, dict) or not isinstance(cid := item.get("id"), str) or not _UUID.fullmatch(cid) or type(item.get("ttlMs")) is not int:
+    if (cid := claimed_id(item)) is None or type(item.get("ttlMs")) is not int:
         return None
     op = item.get("inverter")
     taken = OPS.get(op) if isinstance(op, str) else None
@@ -78,10 +75,16 @@ def binding_by_id(profile: object) -> settingsctl.Binding | None:
 
 
 def owner_values(roles: dict[str, object], binding: settingsctl.Binding | None, entity: Callable[[str], str | None] | None = None) -> str:
-    """DEYE-030: the owner's values for a notice, each by its entity (the inverter's own entity id, else the profile's), never a role key."""
+    """DEYE-030: the owner's values for a notice, each by its entity (the inverter's own entity id, else the profile's), never a role key.
+    GWCTL-009: each value as that entity shows it (Binding.shown), since the owner sets it there; "–" when nothing is held."""
     def name(key: str) -> str:
         return (entity and entity(key)) or (binding.settings.get(key, {}).get("entity") if binding else None) or key
-    return ", ".join(f"{name(k)} = {v}" for k, v in roles.items())
+    return ", ".join(f"{name(k)} = {binding.shown(k, name(k), v) if binding else v}" for k, v in roles.items()) or "–"
+
+
+def held_values(mirror: dict) -> dict[str, object]:
+    """The owner's own values (snapshots) of the roles a mirror still holds."""
+    return {k: r.get("snapshot") for k, r in (mirror.get("roles") or {}).items() if r.get("held")}
 
 
 class SettingsRunner:
@@ -180,16 +183,23 @@ class SettingsRunner:
             s = self.hass.states.get(entity_id)
             return (None, {}, None) if s is None else (s.state, dict(s.attributes), s.last_reported.timestamp())
 
+        def allowed(domain_name: str, service: str) -> bool:
+            return (domain_name, service) in settingsctl.WRITE_SERVICES or (domain_name, service) == b.readback  # the allow-list: never a raw register write
+
+        def can(domain_name: str, service: str) -> bool:
+            """GWCTL-011 (R4): a service the allow-list takes and Home Assistant has; Io asks it before the first frame of an apply."""
+            return allowed(domain_name, service) and self.hass.services.has_service(domain_name, service)
+
         def call(domain_name: str, service: str, data: dict):
             """Raises before any frame (the allow-list, a missing service): the write is not_sent; anything later is unknown."""
-            if (domain_name, service) not in settingsctl.WRITE_SERVICES and (domain_name, service) != b.readback:
-                raise PermissionError(f"{domain_name}.{service}")  # the allow-list: never a raw register write
-            if not self.hass.services.has_service(domain_name, service):
+            if not allowed(domain_name, service):
+                raise PermissionError(f"{domain_name}.{service}")
+            if not can(domain_name, service):
                 raise LookupError(f"{domain_name}.{service}")
             return self.hass.services.async_call(domain_name, service, data, blocking=True,
                                                  return_response=(domain_name, service) == b.readback and b.answers)  # GWCTL-003: update_entity answers nothing
 
-        io = settingsctl.make_io(b, call, state, entity, lambda: device_id, info)
+        io = settingsctl.make_io(b, call, state, entity, lambda: device_id, info, can)
         ctl = settingsctl.Controller(b, io, time.time)
         ctl.serial, ctl.hub = serial, inv_entry.entry_id  # the store key and the inverter entry the mirror records (C1, C4)
         io.before_write = lambda: self.save(ctl)  # DEYE-030 (C3): the snapshot and the armed state are stored before the first frame
@@ -217,13 +227,15 @@ class SettingsRunner:
         return bool(timings) and time.time() >= self.started + timings["startupGraceS"] and any(ctl.io.entity(k) is None for k in ctl.held())
 
     def backup_loads(self, ctl: settingsctl.Controller) -> bool:
-        """D3: the options answer, or the profile's backup-load reading above 0; a reading that is missing or unavailable counts as loads."""
+        """D3: the options answer, or the profile's backup-load reading above 0; a reading that is missing or unavailable, or not a load for
+        less than readS (GWCTL-012), counts as loads."""
         return self._backup(ctl) is not False
 
     def _backup_lets_go(self, ctl: settingsctl.Controller) -> bool:
         """Re-review N6 and delta #6: loads let a held mirror go at once; an unknown reading only once it has lasted the held read, after the
-        startup grace (an entity that is briefly unavailable, a restart)."""
-        state, now = self._backup(ctl), time.time()
+        startup grace (an entity that is briefly unavailable, a restart). GWCTL-012: on the reading itself, never on _backup's readS hold, which
+        only refuses applies (a brief unknown reading followed by quiet ones must not end a held lease; a restart neither)."""
+        state, now = self._reading(ctl), time.time()
         if state is not None:
             self._unknown_since = None
             return state
@@ -232,8 +244,21 @@ class SettingsRunner:
         return now - self._unknown_since >= t.get("readS", 0) and now >= self.started + t.get("startupGraceS", 0)
 
     _unknown_since: float | None = None
+    _quiet_since: float | None = None  # GWCTL-012 (H3): since when the backup readings are not a load (None: a load or unknown sample since)
 
     def _backup(self, ctl: settingsctl.Controller) -> bool | None:
+        """True: loads; False: none, for the server's held read (readS) without a break; None: unknown, or not a load for less than readS.
+        GWCTL-012 (H3, REVIEW-017 1.5): the hold, so a reading that swings around 0 lets a lease go once (_backup_lets_go, on the reading) and
+        is not re-applied on each swing: the apply gate asks this. A restart delays the first apply by readS."""
+        state, now = self._reading(ctl), time.time()
+        if state is not False:
+            self._quiet_since = None
+            return state
+        self._quiet_since = self._quiet_since or now
+        read_s = (self.timings() or {}).get("readS")
+        return False if read_s is not None and now - self._quiet_since >= read_s else None
+
+    def _reading(self, ctl: settingsctl.Controller) -> bool | None:
         """True: loads (the answer, or a reading above 0); False: none; None: the reading is missing or unreadable."""
         if not no_backup(self.entry.options):
             return True
@@ -272,6 +297,9 @@ class SettingsRunner:
         self._op = ctl
         try:
             outcome, reason = await getattr(self, f"_op_{op}")(ctl, item)
+        except Exception as err:  # HA-034: an op that cannot be read is answered (unknown below once a frame of this controller left), never left without a result
+            _LOGGER.warning("A SunnyHome settings op could not be run (%s)", type(err).__name__)
+            outcome, reason = "failed", "invalid_command"
         finally:
             self._op = None
             if ctl.d is not None:
@@ -356,6 +384,8 @@ class SettingsRunner:
     async def _op_apply(self, ctl: settingsctl.Controller, item: dict, schedule: bool = False) -> tuple[str, str | None]:
         """A lease apply, a window, or a day's program (schedule): refused before any write without the option, the timings, the backup
         answer or the definition."""
+        if not schedule and (not apply_seconds(item.get("durationS")) or not isinstance(item.get("active") or item.get("kind"), str)):
+            return "failed", "invalid_command"  # HA-034: a length outside the contract's bounds or a mode that is no text, before any read or write
         if (refused := await self._detected(ctl)) is not None:
             return "failed", refused
         if ctl.d is not None and (found := self.inverter()) is not None and found[2] not in (None, ctl.d["serial"]) or self._armed_elsewhere(ctl, owed=True):
@@ -373,9 +403,9 @@ class SettingsRunner:
         ctl.device(ctl.serial, timings, self.zone)
         if schedule and isinstance(program, dict) and isinstance(program.get("day"), str) and isinstance(program.get("slots"), list):
             reason, _ = await ctl.schedule(program["day"], program["slots"])  # unit 6 sends it (TASK-432); tested with fake ops here
-        elif not schedule and isinstance(program, dict) and type(duration) is int:
+        elif not schedule and isinstance(program, dict):
             reason, _ = await ctl.window(program, time.time() + duration, item.get("active") or item.get("kind"))
-        elif not schedule and isinstance(targets, dict) and type(duration) is int:
+        elif not schedule and isinstance(targets, dict):
             reason, _ = await ctl.apply(item.get("active") or item.get("kind"), {k: str(v) for k, v in targets.items()}, time.time() + duration)
         else:
             return "failed", "invalid_command"
@@ -392,6 +422,8 @@ class SettingsRunner:
         await self._orphans(found)
         if ctl is not None and self._show_left(ctl):
             await self.save(ctl)
+        if ctl is not None:
+            self._backup(ctl)  # GWCTL-012 (H3): every tick samples the backup readings, so the readS hold also runs while nothing is held
         if ctl is None or ctl.d is None or ctl.d["state"] == "idle" and not (ctl.d.get("program") or {}).get("pending"):
             self._unknown_since = None  # delta review nit: an unknown backup reading is timed per held mirror
             return
@@ -444,13 +476,17 @@ class SettingsRunner:
                 await ctl.check()
         if self.entity_gone(ctl) and ctl.held():
             ctl.d.update(state="restore_pending", reason="restore_refused", pendingSince=ctl.d.get("pendingSince") or time.time())
+        elif "startupGraceS" in timings and (late := ctl.unread_since()) is not None and now >= max(late, self.started) + timings["startupGraceS"] \
+                and not (ctl.held("program") and not (ctl.d.get("program") or {}).get("ending")):
+            ctl.unreachable()  # GWCTL-010: an owed restore unread past the bound; never a running lease (in unreachable) nor a running program
         self._issues(ctl)
 
     def _issues(self, ctl: settingsctl.Controller) -> None:
         """The repair issues of the device after a tick or an op."""
         if ctl.d["state"] == "restore_pending":
             ir.async_create_issue(self.hass, DOMAIN, f"{ISSUE}_{ctl.d['serial']}", is_fixable=False, severity=ir.IssueSeverity.ERROR, translation_key=ISSUE,
-                                  translation_placeholders={"inverter": self.label(ctl.serial, ctl.hub)})
+                                  translation_placeholders={"inverter": self.label(ctl.serial, ctl.hub),
+                                                            "values": owner_values(held_values(ctl.d), ctl.b, ctl.io.entity)})  # GWCTL-009
         else:  # DEYE-030 (Low): a pending restore that a read or an op resolved; the values notice of this inverter too
             ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE}_{ctl.d['serial']}")
             ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_VALUES}_{ctl.d['serial']}")
@@ -514,14 +550,27 @@ class SettingsRunner:
     def report(self) -> dict | None:
         """The settings.control block; an idle one as soon as the device is known, so SunnyHome can take the first apply."""
         ctl = self._controller()
-        return None if ctl is None else ctl.known(self._serial, self.timings(), self.zone)
+        block = None if ctl is None else ctl.known(self._serial, self.timings(), self.zone)
+        if block is not None and (left := self._pending_elsewhere()) is not None:
+            block["left"] = left
+        return block
+
+    def _pending_elsewhere(self) -> dict | None:
+        """GWCTL-009 (DEYE-032 limit 1): a restore_pending mirror of this entry kept under another serial than the one it reads now, for the
+        block's "left" key: SunnyHome then shows it to the owner and tells this mirror again after the owner's clear (_stored_clear_restore).
+        ponytail: one a post, the first by serial; the next follows once that one is cleared (a list with a cap if owners ever hold several)."""
+        for serial in sorted(self.data):
+            m = self.data[serial]
+            if serial != self._serial and self.mine(m) and m.get("state") == "restore_pending" and m.get("instance"):
+                return {"serial": serial, "profile": m.get("profile"), "state": m["state"], "reason": m.get("reason"), "instance": m["instance"],
+                        "pendingSince": m.get("pendingSince"), "roles": settingsctl.roles_block(m)}
+        return None
 
 
 def not_restored(hass, mirror: dict, serial: str, inverter: str, entity: Callable[[str], str | None] | None = None) -> None:
     """DEYE-030: the translated repair issue (one per inverter, C6: named) with the owner's values of the held roles, for them to set by hand."""
-    values = {k: r["snapshot"] for k, r in mirror.get("roles", {}).items() if r.get("held")}
     ir.async_create_issue(hass, DOMAIN, f"{ISSUE_VALUES}_{serial}", is_fixable=False, is_persistent=True, severity=ir.IssueSeverity.ERROR, translation_key=ISSUE_VALUES,
-                          translation_placeholders={"values": owner_values(values, binding_by_id(mirror.get("profile")), entity), "inverter": inverter})
+                          translation_placeholders={"values": owner_values(held_values(mirror), binding_by_id(mirror.get("profile")), entity), "inverter": inverter})
 
 
 async def remove(hass, entry, runner: SettingsRunner) -> None:

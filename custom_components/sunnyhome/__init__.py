@@ -108,6 +108,7 @@ ISSUE_OLD = "server_older"  # HA-021: devices are ticked but SunnyHome does not 
 ISSUE_TRIM = "devices_trimmed"  # HA-021: whole devices pass the caps or the byte budget
 ISSUE_WALLBOX = "wallbox_elsewhere"  # HA-028: Wallbox control is on, but another SunnyHome entry posts and controls the charger
 CONTROL_PATH, CONTROL_PATH_HELD = "X-SunnyHome-Control-Path", "held"  # HOME-021 (D20): the server's HomeAssistantDeviceController.CONTROL_PATH
+LIMIT_RESTORE = "limitRestore"  # INVF-018: the states answer's key (value 1) while an export limit restore is owed; the server's HomeAssistantDeviceController.LIMIT_RESTORE (a backend test holds the two together)
 ISSUE_TWICE = "ticked_twice"  # HOME-002: something this entry ticked is ticked in another running SunnyHome entry too
 TWICE_MAX = 5  # HOME-002: repair issues per entry, one per duplicate (the next ones show once these are fixed)
 RELOAD_S = 30  # HA-021: an entity registry change of a shared device reloads the entry after this quiet time
@@ -584,6 +585,15 @@ def offered(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return bool(hass.data.get(DOMAIN, {}).get("control_path", {}).get(entry.entry_id)) if isinstance(hass.data, dict) else False
 
 
+def restore_owed(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """INVF-018: the newest states answer carried LIMIT_RESTORE: SunnyHome lowered this entry's export limit and still has to put the owner's value
+    back. Only SunnyHome's ledger knows that, so it is the server's word, never component state. While it is set the entry claims its inverter
+    commands with the inverter option off too; what it then runs is still decided by payload.Inverter's own gates (with the option off: an exit and
+    a limit restore). Fail closed: an older server or a post without a 200 owes nothing. Kept across a reload on purpose (switching the option off
+    is an options save, which reloads the entry; the first post after it, within 10 s, confirms or clears it); dropped with the entry."""
+    return bool(hass.data.get(DOMAIN, {}).get("limit_restore", {}).get(entry.entry_id)) if isinstance(hass.data, dict) else False
+
+
 def path_open(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """HOME-021: whether this entry may start control of its inverter (an apply, an export limit lower, the options step; the reported control
     of a held path is the owner's option instead, PLAN-056 fix):
@@ -663,10 +673,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await runner.start_leases()
     # BAT-008: the inverter option alone also claims; EV-004: so does the Wallbox control option; WALLBOX-005: and the Other wallbox control option;
     # HA-021: and any whole device (its control is shared with it, D2)
+    started: list = []
+
+    def claims() -> None:
+        """One claim loop per run of the entry. An entry background task: HA cancels it, and the commands it started, on unload or reload."""
+        if not started:
+            started.append(entry.async_create_background_task(hass, runner.run(), "SunnyHome commands"))
+    # INVF-018: an answer that says an export limit restore is owed starts the loop too (the inverter option off, no other option on).
+    # ponytail: once started it runs until the entry reloads, so a claim without a header stays open after the restore; a stop when that matters.
+    pusher.claims = claims
     if entry.options.get(CONF_CONTROL) or entry.options.get(CONF_INVERTER) or entry.options.get(CONF_WALLBOX) or entry.options.get(CONF_OTHER_WALLBOX) \
-            or entry.options.get(CONF_DEVICES) or runner.settings_claims():  # DEYE-013: a settings-controlled inverter claims too (its restores)
-        # An entry background task: HA cancels it, and the commands it started, on unload or reload.
-        entry.async_create_background_task(hass, runner.run(), "SunnyHome commands")
+            or entry.options.get(CONF_DEVICES) or runner.settings_claims() \
+            or restore_owed(hass, entry):  # DEYE-013: a settings-controlled inverter claims too (its restores); INVF-018: and an owed export limit restore
+        claims()
     if entry.options.get(CONF_DEVICES):  # HA-021: a new, changed or removed entity of a shared device reloads the entry (debounced), so the watcher follows
         pending: list = []
         follow = (frozenset(entry.options[CONF_DEVICES]), frozenset(watched(hass, entry)))
@@ -725,6 +744,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     except Exception as err:  # noqa: BLE001 - best effort; the issue says what is left
         _LOGGER.debug("Settings restore at removal failed: %s", type(err).__name__)
     hass.data.get(DOMAIN, {}).get("settings_timings", {}).pop(entry.entry_id, None)
+    hass.data.get(DOMAIN, {}).get("limit_restore", {}).pop(entry.entry_id, None)  # INVF-018
     # EV-004: a stored wallbox lease gets a best-effort write of its normal mode first, only while the charger still shows what the lease
     # set (post review P3-4: never over a hand change)
     store = storage.Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.wallbox")
@@ -764,6 +784,7 @@ class Pusher:
         self.url = f"{entry.data[CONF_URL]}/api/ha/v1/states"
         self.headers = {"Authorization": f"Bearer {entry.data[CONF_TOKEN]}"}
         self.busy = self.stopped = self.warned = self.unloaded = False
+        self.claims = None  # INVF-018: starts the entry's claim loop once (set at setup), for an answer that says an export limit restore is owed
         self.states_off = False  # HA-012: set by a 422 on a post with binary sensors or people; kept until the entry reloads
         self.heat_off = False  # HA-013: the same for heat pumps and boilers, on its own, so a refused heat item never silences the others
         self.wallboxes_off = False  # WALLBOX-005: the same for the Other wallbox, on its own
@@ -1171,6 +1192,15 @@ class Pusher:
         if not self.unloaded:
             self.hass.data.setdefault(DOMAIN, {}).setdefault("control_path", {})[self.entry.entry_id] = offered
 
+    def owe(self, owed: bool) -> None:
+        """INVF-018: the newest answer's word that an export limit restore is owed through this entry (restore_owed; a post without a 200 or without
+        the key clears it), and the claim loop it needs: with the inverter option off no other option may have started one."""
+        if self.unloaded:
+            return
+        self.hass.data.setdefault(DOMAIN, {}).setdefault("limit_restore", {})[self.entry.entry_id] = owed
+        if owed and self.claims is not None:
+            self.claims()
+
     async def post(self, body: dict, v2: bool = False) -> None:
         """Never logs the token, payload values or device names; only counts. HA-021: a 0.20.0-shape post (v2) goes gzip-compressed (unless caps_off),
         with its own Content-Encoding and Content-Type and within the byte budget; every 200 tells whether SunnyHome takes that shape ("contract":2)."""
@@ -1197,6 +1227,7 @@ class Pusher:
                     timings = answer.get("settingsControl") if isinstance(answer, dict) else None  # DEYE-013: the core's timings, or none
                     self.hass.data.setdefault(DOMAIN, {}).setdefault("settings_timings", {})[self.entry.entry_id] = timings if settings_runner.valid_timings(timings) else None
                     self.offer(held and isinstance(answer, dict) and answer.get("controlPath") == 1)  # HOME-021: a path not held is never offered
+                    self.owe(isinstance(answer, dict) and answer.get(LIMIT_RESTORE) == 1)  # INVF-018
                     if isinstance(answer, dict) and answer.get("history") == 1 and self.history is not None:  # PAR-019: SunnyHome takes the history
                         self.history.start()
                     if not self.contract:  # an old (rolled back) server explains the refusals: a re-deploy's contract switches back without a reload
@@ -1213,6 +1244,7 @@ class Pusher:
             _LOGGER.debug("Post failed: %s", type(err).__name__)
         if status != 200:
             self.offer(False)
+            self.owe(False)
         if status == 200:
             self.delay, self.retry_at = 0, 0.0
         elif status == 401:
@@ -1712,16 +1744,20 @@ class CommandRunner:
             if status == 200 and isinstance(commands, list):
                 delay = 0
                 for item in commands:
-                    if (cid := settings_runner.settings_op(item, settings_inverter(self.hass, self.entry) is not None)) is not None:  # DEYE-013
-                        self.entry.async_create_background_task(self.hass, self.execute_settings(cid, item, sent), "SunnyHome settings op")
-                        continue
                     inverter = isinstance(item, dict) and "inverter" in item  # BAT-008
                     generic = isinstance(item, dict) and item.get("wallbox") == "set_current"  # WALLBOX-005
                     wallbox = isinstance(item, dict) and "wallbox" in item and not generic  # EV-004
                     parse = payload.parse_generic if generic else payload.parse_wallbox if wallbox else payload.parse_inverter if inverter else payload.parse_command
                     run = self.execute_generic if generic else self.execute_wallbox if wallbox else self.execute_reset \
                         if inverter and item.get("inverter") == "reset" else self.execute_inverter if inverter else self.execute
-                    cid, cmd = parse(item)
+                    try:
+                        if (cid := settings_runner.settings_op(item, settings_inverter(self.hass, self.entry) is not None)) is not None:  # DEYE-013
+                            self.entry.async_create_background_task(self.hass, self.execute_settings(cid, item, sent), "SunnyHome settings op")
+                            continue
+                        cid, cmd = parse(item)
+                    except Exception as err:  # HA-034: an item that cannot be read is answered failed by its path's executor; the loop goes on
+                        _LOGGER.debug("A claimed command could not be read (%s)", type(err).__name__)
+                        cid, cmd = payload.claimed_id(item), None
                     if cid is not None:  # an invalid command without a valid id is dropped
                         self.entry.async_create_background_task(self.hass, run(cid, cmd, sent), "SunnyHome command")
                 if not commands:
@@ -1827,7 +1863,10 @@ class CommandRunner:
         headers = {**self.headers, "X-SunnyHome-Leases": "1"} if path == "claim" else self.headers
         if path == "claim":  # RA-004: from 0.6.0 SunnyHome also sends no_discharge (mode 7); HA-014: from 0.16.0 heat commands; WALLBOX-005: from 0.17.0 set_current; so on every claim
             headers["X-SunnyHome-Component"] = VERSION
-        if path == "claim" and (self.entry.options.get(CONF_INVERTER) and link_inverter(self.hass, self.entry) or self.settings_claims()):  # BAT-008: inverter commands only while the option is on; HA-028: not without this entry's inverter; DEYE-013: or this entry's settings-controlled inverter (its restores must reach it with the option off)
+        # BAT-008: inverter commands only while the option is on; INVF-018: or while SunnyHome says an export limit restore is owed (restore_owed);
+        # HA-028: not without this entry's inverter; DEYE-013: or this entry's settings-controlled inverter (its restores must reach it with the option off)
+        if path == "claim" and ((self.entry.options.get(CONF_INVERTER) or restore_owed(self.hass, self.entry)) and link_inverter(self.hass, self.entry)
+                                or self.settings_claims()):
             headers["X-SunnyHome-Inverter"] = "1"
         if path == "claim" and (self.entry.options.get(CONF_WALLBOX) and oldest_entry(self.hass, self.entry)  # HA-027 review P2-4
                                 or self.entry.options.get(CONF_OTHER_WALLBOX)):  # EV-004, WALLBOX-005: wallbox commands only while an option is on
