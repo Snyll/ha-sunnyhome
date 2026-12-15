@@ -26,7 +26,7 @@ from homeassistant.helpers.selector import (
 )
 
 from . import (
-    binary_shareable, device_choices, heat_controllable, heat_shareable, instance_key, inverter_entries, link_inverter, oldest_entry, path_held, path_open, TITLE, other_wallbox_ids, payload, person_shareable, sensor_shareable,
+    binary_shareable, device_choices, entry_shape, heat_controllable, heat_shareable, instance_key, inverter_entries, link_inverter, oldest_entry, path_held, path_open, TITLE, other_wallbox_ids, payload, person_shareable, sensor_shareable,
     settings_inverter, settings_runner, settings_timings, shareable, sibling_ids, siblings, solax_charger, solax_remote, unshared_entries,
 )
 from .const import (
@@ -129,6 +129,9 @@ class SunnyHomeOptionsFlow(OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        # LIMIT-011: the id rule and the caps of this entry's running pusher (its server's, once it answered); 64 and 32 for the 0.19.0 shape or an
+        # entry that is not running. The same values go into the texts.
+        caps, (most, most_sensors) = entry_shape(self.hass, self.config_entry)
         if user_input is None and not self._asked and self._hub_needed():  # HA-029: the inverter comes first, where the repair issue sends the user
             return await self.async_step_hub()
         if user_input is not None:
@@ -139,19 +142,19 @@ class SunnyHomeOptionsFlow(OptionsFlow):
             people = user_input.get(CONF_PEOPLE, [])
             heat = user_input.get(CONF_HEAT, [])
             devices = user_input.get(CONF_DEVICES, [])
-            choices = {device_id: ents for device_id, _, ents in device_choices(self.hass, other_wallbox_ids(self.config_entry.options))}
+            choices = {device_id: ents for device_id, _, ents in device_choices(self.hass, other_wallbox_ids(self.config_entry.options), caps)}
             expanded = {ent.entity_id for device_id in devices for ent in choices.get(device_id, ())}
             device_sensors = {entity_id for entity_id in expanded if entity_id.startswith("sensor.")}
-            if len(chosen) + len(binary) + len(people) + len(heat) > payload.MAX_ENTITIES:  # HA-012, HA-013: one cap of 64 for all four lists
+            if len(chosen) + len(binary) + len(people) + len(heat) > most:  # HA-012, HA-013: one cap for all four lists
                 errors[CONF_ENTITIES] = errors[CONF_BINARY] = errors[CONF_PEOPLE] = errors[CONF_HEAT] = "too_many"
-            elif not set(control) <= set(chosen) | set(heat):  # also keeps the control list within the 64 cap (HA-014: a heat entity may be ticked too)
+            elif not set(control) <= set(chosen) | set(heat):  # also keeps the control list within that cap (HA-014: a heat entity may be ticked too)
                 errors[CONF_CONTROL] = "control_not_shared"
-            elif len(sensors) > payload.MAX_SENSORS:
+            elif len(sensors) > most_sensors:
                 errors[CONF_SENSORS] = "too_many_sensors"
             elif not set(devices) <= choices.keys():  # HA-021: a device of an energy integration or the Energy dashboard, or one that is gone
                 errors[CONF_DEVICES] = "device_not_shareable"
-            elif (len(set(chosen + binary + people + heat) | (expanded - device_sensors)) > payload.MAX_DEVICE_ENTITIES
-                  or len(set(sensors) | device_sensors) > payload.MAX_DEVICE_SENSORS):  # HA-021: what the devices expand to, against the raised caps
+            elif (len(set(chosen + binary + people + heat) | (expanded - device_sensors)) > caps.entities
+                  or len(set(sensors) | device_sensors) > caps.sensors):  # HA-021: what the devices expand to, against the raised caps
                 errors[CONF_DEVICES] = "too_many_device_entities"
             else:
                 self._data = {CONF_ENTITIES: chosen, CONF_CONTROL: control, CONF_SENSORS: sensors, CONF_BINARY: binary, CONF_PEOPLE: people, CONF_HEAT: heat,
@@ -159,13 +162,13 @@ class SunnyHomeOptionsFlow(OptionsFlow):
                 return await self._inverter_or_wallbox()
         excluded = unshared_entries(self.hass)  # DEYE-003: a Deye entry's entities are never offered
         options = self._options(lambda ent: shareable(ent, excluded))
-        sensor_options = self._options(lambda ent: sensor_shareable(ent, excluded))
-        binary_options = self._options(lambda ent: binary_shareable(ent, excluded))
-        people_options = self._options(person_shareable)
-        heat_options = self._options(lambda ent: heat_shareable(ent, excluded))
+        sensor_options = self._options(lambda ent: sensor_shareable(ent, excluded, caps))
+        binary_options = self._options(lambda ent: binary_shareable(ent, excluded, caps))
+        people_options = self._options(lambda ent: person_shareable(ent, caps))
+        heat_options = self._options(lambda ent: heat_shareable(ent, excluded, caps))
         # PLAN-031 integration: a heat entity without a target is not offered for control (HA-021, D7: one with a low and a high target is)
         control_options = options + [o for o in heat_options if heat_controllable(self.hass.states.get(o["value"]))]
-        device_options = [SelectOptionDict(value=device_id, label=label) for device_id, label, _ in device_choices(self.hass, other_wallbox_ids(self.config_entry.options))]
+        device_options = [SelectOptionDict(value=device_id, label=label) for device_id, label, _ in device_choices(self.hass, other_wallbox_ids(self.config_entry.options), caps)]
         # HA-021: whole devices first; HA-014: the control list
         offered = {CONF_DEVICES: device_options, CONF_ENTITIES: options, CONF_CONTROL: control_options, CONF_SENSORS: sensor_options, CONF_BINARY: binary_options,
                    CONF_PEOPLE: people_options, CONF_HEAT: heat_options}
@@ -173,7 +176,7 @@ class SunnyHomeOptionsFlow(OptionsFlow):
         if siblings(self.hass, self.config_entry):  # HOME-002: what another running entry shares is not offered; this entry's own ticks stay
             taken = sibling_ids(self.hass, self.config_entry)
             own = {e for key in offered for e in (user_input or self.config_entry.options).get(key, [])}
-            device_ents = {device_id: ents for device_id, _, ents in device_choices(self.hass, other_wallbox_ids(self.config_entry.options))}
+            device_ents = {device_id: ents for device_id, _, ents in device_choices(self.hass, other_wallbox_ids(self.config_entry.options), caps)}
             free = lambda value: value in own or (value not in taken and not any(e.entity_id in taken for e in device_ents.get(value, ())))  # noqa: E731
             offered = {key: [o for o in listed if free(o["value"])] for key, listed in offered.items()}
             texts = await translation.async_get_translations(self.hass, self.hass.config.language, "options", [DOMAIN])
@@ -187,7 +190,8 @@ class SunnyHomeOptionsFlow(OptionsFlow):
         schema = vol.Schema({vol.Optional(key): SelectSelector(SelectSelectorConfig(options=listed, multiple=True, mode=SelectSelectorMode.LIST))
                              for key, listed in offered.items()})
         return self.async_show_form(
-            step_id="init", data_schema=self.add_suggested_values_to_schema(schema, current), errors=errors, description_placeholders={"hint": hint}
+            step_id="init", data_schema=self.add_suggested_values_to_schema(schema, current), errors=errors,
+            description_placeholders={"hint": hint, "most": str(most), "most_sensors": str(most_sensors), "entities": str(caps.entities), "sensors": str(caps.sensors)},
         )
 
     async def async_step_hub(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:

@@ -11,8 +11,9 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -176,13 +177,58 @@ MAX_READINGS = 64
 MAX_ENTITIES = 64
 MAX_NAME = 64
 STATES = frozenset({"on", "off", "unavailable", "unknown"})
-# The server's entity id rule; one entity outside it would make the server refuse the whole post.
-_ENTITY_ID = re.compile(r"(switch|light)\.[a-z0-9_]{1,200}")
+
+
+@dataclass(frozen=True)
+class Caps:
+    """LIMIT-011: the server's caps of one 0.20.0-shape post, from the "caps" object of its states answer: how many entities and sensors it takes and
+    how long a whole entity id (domain.object) may be. The defaults are the one place the values of a server that names none live (512 and 512, a
+    whole id of 207, a sensor's of 64); a server that names its caps has one id length for every domain."""
+    entities: int = 512
+    sensors: int = 512
+    id_length: int = 207
+    sensor_id_length: int = 64
+
+    @staticmethod
+    def of(raw: object) -> Caps | None:
+        """The caps of an answer's (or the store's) "caps" object; None for anything but three whole numbers within sane bounds (a bool is none)."""
+        if not isinstance(raw, dict):
+            return None
+        entities, sensors, length = (raw.get(key) for key in ("entities", "sensors", "entityIdLength"))
+        # the bounds only keep a damaged answer out: an id rule needs room for the longest domain, and Home Assistant's ids stop at 255
+        if any(type(n) is not int for n in (entities, sensors, length)) or not (1 <= entities <= 65536 and 1 <= sensors <= 65536 and 32 <= length <= 255):
+            return None
+        return Caps(entities, sensors, length, length)
+
+    def wire(self) -> dict:
+        """The "caps" object again, as the store keeps it."""
+        return {"entities": self.entities, "sensors": self.sensors, "entityIdLength": self.id_length}
+
+
+FALLBACK = Caps()
+
+
+@lru_cache(maxsize=64)
+def id_rule(domains: tuple[str, ...], caps: Caps = FALLBACK) -> re.Pattern:
+    """LIMIT-011: the server's entity id rule for these domains, built from the caps' length (never a typed count): the whole id domain.object stays
+    within the length and the object is never longer than a switch's (the server's database checks), so at 207 a light's object stops at 200 too.
+    Cached: the share rules ask per entity on every push."""
+    def most(domain: str) -> int:
+        length = caps.sensor_id_length if domain == "sensor" else caps.id_length
+        return min(length - len(domain) - 1, length - len("switch."))
+    return re.compile("|".join(rf"{domain}\.[a-z0-9_]{{1,{most(domain)}}}" for domain in domains))
+
+
+# The server's entity id rule; one entity outside it would make the server refuse the whole post. LIMIT-011: each name below is the domains of one
+# rule, and id_rule() builds its pattern from the caps.
+# ponytail: commands and leases (parse_command, is_heat, is_setting, Leases) check ids against FALLBACK's length, which equals the server's today,
+# and controllable() is their real gate; pass the entry's caps there if the server ever takes longer ids than 207.
+_ENTITY_ID = ("switch", "light")
 # HA-012 (0.14.0): picked binary sensors and people ride in the same "entities" list (kind "binary" / "person"), read only and never in the
-# command or lease rules above. The id bound keeps the whole id within the server's 207 characters ("binary_sensor." is 14).
+# command or lease rules above. The id bound keeps the whole id within the server's length (id_rule).
 BINARY_CLASSES = frozenset({"door", "window", "garage_door", "opening", "motion", "occupancy"})
-# HA-013 (0.15.0): picked heat pumps and boilers (climate, water_heater) ride there too (kind = the domain, plus a "heat" object), read only; "climate." is 8
-# characters and "water_heater." 13, so their ids stop at 199 and 194. Everything in "heat" is sanitised here, because one item the server refuses refuses the post.
+# HA-013 (0.15.0): picked heat pumps and boilers (climate, water_heater) ride there too (kind = the domain, plus a "heat" object), read only, their ids
+# within the same length. Everything in "heat" is sanitised here, because one item the server refuses refuses the post.
 HEAT_DOMAINS = frozenset({"climate", "water_heater"})
 MAX_HEAT_TEXT = 32  # a mode, an action or the state (UTF-16 code units, like the server)
 MAX_HEAT_MODES = 8
@@ -194,14 +240,12 @@ AIR_LISTS = frozenset(item[1] for item in AIR)
 MAX_AIR_MODES = 16
 HEAT_LIMIT = 1000  # a number beyond it is not a temperature
 # HA-014 (0.16.0): the heat entities a command may name (the same id bounds as the readings above).
-_HEAT_ENTITY = re.compile(r"climate\.[a-z0-9_]{1,199}|water_heater\.[a-z0-9_]{1,194}")
-_STATE_ID = re.compile(r"(switch|light)\.[a-z0-9_]{1,200}|binary_sensor\.[a-z0-9_]{1,193}|person\.[a-z0-9_]{1,200}"
-                       r"|climate\.[a-z0-9_]{1,199}|water_heater\.[a-z0-9_]{1,194}|(select|number)\.[a-z0-9_]{1,200}")
+_HEAT_ENTITY = ("climate", "water_heater")
 # HA-021 (0.20.0): the shape a server that answers "contract":2 takes (HA-019). Whole devices add selects and numbers (their own kinds), the HA device
 # id and model, a config entity's category, a sensor's state class and Energy dashboard role, and a climate's humidity, presets and range targets.
 SETTING_DOMAINS = frozenset({"select", "number"})
-_SETTING_ENTITY = re.compile(r"(select|number)\.[a-z0-9_]{1,200}")
-MAX_DEVICE_ENTITIES = MAX_DEVICE_SENSORS = 512  # the server's caps for the 0.20.0 shape (HomeAssistantEntities.MAXIMUM, SENSORS)
+_SETTING_ENTITY = ("select", "number")
+_STATE_ID = (*_ENTITY_ID, "binary_sensor", "person", *_HEAT_ENTITY, *_SETTING_ENTITY)  # every domain of the "entities" list
 # The server inflates at most 2 MiB and takes at most 256 KiB compressed (HA-019 post review; the spec's 512 KiB was lowered): a body stays under both.
 GZIP_BUDGET, JSON_BUDGET = 240 * 1024, 2_000_000
 MAX_OPTIONS, MAX_OPTION_TEXT = 32, 64
@@ -214,13 +258,13 @@ ANY_CLASS = re.compile(r"[a-z0-9_]{1,32}")
 STATE_CLASSES = frozenset({"measurement", "total", "total_increasing"})
 ENERGY_ROLES = ("grid", "solar", "battery")
 # HA-005: picked sensors. The server's rules again (one item outside them refuses the whole post): the id within the rule bound
-# (64 characters), these device classes (HA-011: battery, voltage, current, humidity, gas and water added; gas and water are meter totals like
+# (id_rule: a whole id of 64 characters unless the server names a length), these device classes (HA-011: battery, voltage, current, humidity, gas and water added; gas and water are meter totals like
 # energy), at most 32, state and unit lengths counted like the server (UTF-16 code units).
 MAX_SENSORS = 32
 MAX_STATE = 64
 MAX_UNIT = 16
 SENSOR_CLASSES = frozenset({"temperature", "power", "energy", "battery", "voltage", "current", "humidity", "gas", "water"})
-SENSOR_ID = re.compile(r"sensor\.[a-z0-9_]{1,57}")
+SENSOR_ID = ("sensor",)
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "host.docker.internal"})
 # ISET-004 (0.5.0): the inverter settings of the hub, read only. Which entities count is the mapping profile's business: the
 # component ships copies of the server's Home Assistant profiles (profiles/home_assistant.<integration>.json, kept equal by
@@ -554,12 +598,12 @@ def _utf16(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _sensors(sensors: Sequence[Sensor], v2: bool = False, cap: int = MAX_SENSORS) -> list[dict]:
+def _sensors(sensors: Sequence[Sensor], v2: bool = False, cap: int = MAX_SENSORS, caps: Caps = FALLBACK) -> list[dict]:
     """The sensor items the server accepts: valid ids once, the three classes, bounded state and unit, at most 32.
     HA-021: the 0.20.0 shape takes any class of [a-z0-9_]{1,32} or none, the state class and the Energy dashboard role, and up to cap."""
     items, seen = [], set()
     for s in sensors:
-        if not SENSOR_ID.fullmatch(s.entity_id) or s.entity_id in seen \
+        if not id_rule(SENSOR_ID, caps).fullmatch(s.entity_id) or s.entity_id in seen \
                 or not (s.device_class is None or ANY_CLASS.fullmatch(s.device_class) if v2 else s.device_class in SENSOR_CLASSES):
             continue
         seen.add(s.entity_id)
@@ -630,6 +674,7 @@ def build(
     wallboxes: list[dict] | None = None,
     v2: bool = False,
     limits: tuple[int, int] = (MAX_ENTITIES, MAX_SENSORS),
+    caps: Caps = FALLBACK,
 ) -> dict:
     """Body of POST /api/ha/v1/states.
 
@@ -644,8 +689,8 @@ def build(
     hub_info is the hub's plugin and manufacturer (HA-008, see hub()), sent beside the readings of a solax_modbus hub.
     wallbox is the EV-charger hub's envelope (EV-004, see wallbox_report()), sent beside either inverter key.
     wallboxes is the list of the Other wallbox item (WALLBOX-005, see generic_report()), sent beside "wallbox".
-    HA-021: v2 is the 0.20.0 shape (sensors of any class); limits are the entity and sensor caps (64/32, or 512/512 for a gzip post). The caller passes
-    the new keys and kinds only for that shape.
+    HA-021: v2 is the 0.20.0 shape (sensors of any class); limits are the entity and sensor caps (64/32, or the server's for a gzip post). The caller passes
+    the new keys and kinds only for that shape. LIMIT-011: caps carry the id rule of the server this post goes to (one id outside it refuses the post).
     """
     solax = None if readings is None else {
         "serial": serial,
@@ -654,7 +699,7 @@ def build(
             for key, unit, state, reported in readings[:MAX_READINGS]
         ],
     }
-    items = [item for e in entities if _STATE_ID.fullmatch(e.entity_id) and (e.device_class in BINARY_CLASSES or not e.entity_id.startswith("binary_sensor."))
+    items = [item for e in entities if id_rule(_STATE_ID, caps).fullmatch(e.entity_id) and (e.device_class in BINARY_CLASSES or not e.entity_id.startswith("binary_sensor."))
              and (item := _entity(e, control)) is not None][:limits[0]]
     if solax is not None and integration != "solax_modbus":
         body = {"sentAt": _iso(sent_at), "inverter": {"integration": integration, **solax}, "entities": items}
@@ -667,7 +712,7 @@ def build(
             solax.update(hub_info)
         body = {"sentAt": _iso(sent_at), "solax": solax, "entities": items}
     if sensors is not None:  # expand -> contract: only while sensors are ticked (a backend before HA-005 refuses the key)
-        body["sensors"] = _sensors(sensors, v2, limits[1])
+        body["sensors"] = _sensors(sensors, v2, limits[1], caps)
     if wallbox is not None:  # EV-004: only with an EV-charger hub (a backend before EV-004 refuses a solax_modbus wallbox)
         body["wallbox"] = wallbox
     if wallboxes is not None:  # WALLBOX-005: only with an Other wallbox set up (a backend before it refuses the key)
@@ -771,12 +816,12 @@ class Env(NamedTuple):
 
 
 def is_heat(entity_id: object) -> bool:
-    return isinstance(entity_id, str) and _HEAT_ENTITY.fullmatch(entity_id) is not None
+    return isinstance(entity_id, str) and id_rule(_HEAT_ENTITY).fullmatch(entity_id) is not None
 
 
 def is_setting(entity_id: object) -> bool:
     """HA-021: a select or number entity (commanded and leased in the heat shape)."""
-    return isinstance(entity_id, str) and _SETTING_ENTITY.fullmatch(entity_id) is not None
+    return isinstance(entity_id, str) and id_rule(_SETTING_ENTITY).fullmatch(entity_id) is not None
 
 
 def restorable(entity_id: object) -> bool:
@@ -820,7 +865,7 @@ def parse_command(item: object) -> tuple[str | None, Command | None]:
         return cid, (Command(cid, entity_id, action, None, ttl, lease, value, mode, high_n, None, zero) if valid else None)
     valid = (
         item.keys() in (_COMMAND_KEYS, _LEASED_KEYS)
-        and isinstance(entity_id, str) and _ENTITY_ID.fullmatch(entity_id) is not None
+        and isinstance(entity_id, str) and id_rule(_ENTITY_ID).fullmatch(entity_id) is not None
         # 1-100 only: brightness_pct 0 would switch the light off
         and (level is None if action in ("on", "off", "lease_renew", "lease_cancel")
              else action == "level" and type(level) is int and 1 <= level <= 100)
@@ -1296,7 +1341,7 @@ class Leases:
                 continue  # a damaged entry is dropped, never guessed
             if not isinstance(eid, str):
                 continue
-            if _ENTITY_ID.fullmatch(eid) and lease.target in ("on", "level"):
+            if id_rule(_ENTITY_ID).fullmatch(eid) and lease.target in ("on", "level"):
                 self.items[eid] = lease
             elif (restorable(eid) and lease.target == "restore" and lease.prev is not None and lease.set is not None and lease.prev.keys() == lease.set.keys()
                   and any(want is not None for want in lease.set.values())):

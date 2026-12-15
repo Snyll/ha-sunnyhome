@@ -312,39 +312,40 @@ def shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset()) -> 
             and not (excluded and ent.config_entry_id in excluded))
 
 
-def sensor_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset()) -> bool:
+def sensor_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset(), caps: payload.Caps = payload.FALLBACK) -> bool:
     """The allow-list rule for picked sensors (HA-005): an enabled sensor of a payload.SENSOR_CLASSES class (HA-011: temperature, power, energy, battery, voltage,
-    current, humidity, gas, water), not of an inverter integration."""
+    current, humidity, gas, water), not of an inverter integration. LIMIT-011: caps (here and in the rules below) carry the id length of the
+    entry's server (entry_shape); without them the rule of a server that names no caps applies."""
     return (
         ent.domain == "sensor" and ent.platform not in INVERTERS and not ent.disabled
         and not (excluded and ent.config_entry_id in excluded)
         and (ent.device_class or ent.original_device_class) in payload.SENSOR_CLASSES
-        and payload.SENSOR_ID.fullmatch(ent.entity_id) is not None
+        and payload.id_rule(payload.SENSOR_ID, caps).fullmatch(ent.entity_id) is not None
     )
 
 
-def binary_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset()) -> bool:
+def binary_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset(), caps: payload.Caps = payload.FALLBACK) -> bool:
     """HA-012: an enabled binary sensor of a payload.BINARY_CLASSES class (door, window, garage door, opening, motion, occupancy), not of an
     inverter integration."""
     return (
         ent.domain == "binary_sensor" and ent.platform not in INVERTERS and not ent.disabled
         and not (excluded and ent.config_entry_id in excluded)
         and (ent.device_class or ent.original_device_class) in payload.BINARY_CLASSES
-        and payload._STATE_ID.fullmatch(ent.entity_id) is not None
+        and payload.id_rule(payload._STATE_ID, caps).fullmatch(ent.entity_id) is not None
     )
 
 
-def person_shareable(ent: er.RegistryEntry) -> bool:
+def person_shareable(ent: er.RegistryEntry, caps: payload.Caps = payload.FALLBACK) -> bool:
     """HA-012: an enabled person entity (shared as home or away only, see payload._person_state)."""
-    return ent.domain == "person" and not ent.disabled and payload._STATE_ID.fullmatch(ent.entity_id) is not None
+    return ent.domain == "person" and not ent.disabled and payload.id_rule(payload._STATE_ID, caps).fullmatch(ent.entity_id) is not None
 
 
-def heat_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset()) -> bool:
+def heat_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset(), caps: payload.Caps = payload.FALLBACK) -> bool:
     """HA-013: an enabled climate or water_heater entity (a heat pump or boiler) that is not of an inverter integration; read only."""
     return (
         ent.domain in payload.HEAT_DOMAINS and ent.platform not in INVERTERS and not ent.disabled
         and not (excluded and ent.config_entry_id in excluded)
-        and payload._STATE_ID.fullmatch(ent.entity_id) is not None
+        and payload.id_rule(payload._STATE_ID, caps).fullmatch(ent.entity_id) is not None
     )
 
 
@@ -358,30 +359,31 @@ def heat_controllable(state) -> bool:
     return isinstance(features, int) and (features & 1 == 1 or features & 2 == 2 and getattr(state, "domain", None) != "water_heater")
 
 
-def setting_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset()) -> bool:
+def setting_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset(), caps: payload.Caps = payload.FALLBACK) -> bool:
     """HA-021: an enabled select or number of a whole device, not of an energy integration, within the server's id rule."""
     return (ent.domain in payload.SETTING_DOMAINS and ent.platform not in ENERGY_PLATFORMS and not ent.disabled
-            and not (excluded and ent.config_entry_id in excluded) and payload._STATE_ID.fullmatch(ent.entity_id) is not None)
+            and not (excluded and ent.config_entry_id in excluded) and payload.id_rule(payload._STATE_ID, caps).fullmatch(ent.entity_id) is not None)
 
 
-def device_sensor_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset()) -> bool:
+def device_sensor_shareable(ent: er.RegistryEntry, excluded: frozenset[str] = frozenset(), caps: payload.Caps = payload.FALLBACK) -> bool:
     """HA-021 (D3): a numeric sensor of a whole device, of any class within the server's rule or none: one of SENSOR_CLASSES, or one with a state
     class or a unit (never an enum, timestamp or date)."""
     kind = ent.device_class or ent.original_device_class
     return (
         ent.domain == "sensor" and ent.platform not in ENERGY_PLATFORMS and not ent.disabled and not (excluded and ent.config_entry_id in excluded)
-        and payload.SENSOR_ID.fullmatch(ent.entity_id) is not None and (kind is None or payload.ANY_CLASS.fullmatch(kind) is not None)
+        and payload.id_rule(payload.SENSOR_ID, caps).fullmatch(ent.entity_id) is not None and (kind is None or payload.ANY_CLASS.fullmatch(kind) is not None)
         and kind not in NOT_NUMERIC and (kind in payload.SENSOR_CLASSES or bool((ent.capabilities or {}).get("state_class")) or bool(ent.unit_of_measurement))
     )
 
 
-def _expands(ent: er.RegistryEntry, excluded: frozenset[str]) -> bool:
+def _expands(ent: er.RegistryEntry, excluded: frozenset[str], caps: payload.Caps = payload.FALLBACK) -> bool:
     """HA-021: the existing *_shareable rules plus the select, number and device sensor rules (a person has no device)."""
-    return (shareable(ent, excluded) or binary_shareable(ent, excluded) or heat_shareable(ent, excluded) or setting_shareable(ent, excluded)
-            or device_sensor_shareable(ent, excluded))
+    return (shareable(ent, excluded) or binary_shareable(ent, excluded, caps) or heat_shareable(ent, excluded, caps) or setting_shareable(ent, excluded, caps)
+            or device_sensor_shareable(ent, excluded, caps))
 
 
-def whole_device(registry: er.EntityRegistry, device_id: str, excluded: frozenset[str], roles: dict, ow: frozenset[str]) -> list[er.RegistryEntry] | None:
+def whole_device(registry: er.EntityRegistry, device_id: str, excluded: frozenset[str], roles: dict, ow: frozenset[str],
+                 caps: payload.Caps = payload.FALLBACK) -> list[er.RegistryEntry] | None:
     """HA-021: the entities a whole-device share sends, by entity id; None for a device that is never expanded: one with an entity of an energy
     integration (ENERGY_PLATFORMS, a Deye entry) or one the Energy dashboard uses (D6). Disabled, hidden and diagnostic entities (sensors excepted, D3)
     and the Other wallbox entities are left out."""
@@ -389,7 +391,7 @@ def whole_device(registry: er.EntityRegistry, device_id: str, excluded: frozense
     if not ents or any(ent.platform in ENERGY_PLATFORMS or (excluded and ent.config_entry_id in excluded) or ent.entity_id in roles for ent in ents):
         return None
     return sorted((ent for ent in ents if ent.entity_id not in ow and not ent.disabled and ent.hidden_by is None
-                   and (ent.entity_category != "diagnostic" or ent.domain == "sensor") and _expands(ent, excluded)), key=lambda ent: ent.entity_id)
+                   and (ent.entity_category != "diagnostic" or ent.domain == "sensor") and _expands(ent, excluded, caps)), key=lambda ent: ent.entity_id)
 
 
 def energy_roles(hass: HomeAssistant) -> dict[str, str]:
@@ -428,7 +430,8 @@ def shared_devices(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, list[er
     if not devices:
         return {}
     registry, excluded, roles, ow = er.async_get(hass), unshared_entries(hass), energy_roles(hass), other_wallbox_ids(entry.options)
-    return {device_id: ents for device_id in devices if (ents := whole_device(registry, device_id, excluded, roles, ow))}
+    caps = entry_shape(hass, entry)[0]  # LIMIT-011: each entry by its own server's id rule
+    return {device_id: ents for device_id in devices if (ents := whole_device(registry, device_id, excluded, roles, ow, caps))}
 
 
 def device_entities(hass: HomeAssistant, entry: ConfigEntry) -> list[er.RegistryEntry]:
@@ -495,14 +498,14 @@ def all_devices(hass: HomeAssistant) -> list:
     return [devices.async_get(item) if isinstance(item, str) else item for item in devices.devices]
 
 
-def device_choices(hass: HomeAssistant, ow: frozenset[str]) -> list[tuple[str, str, list[er.RegistryEntry]]]:
+def device_choices(hass: HomeAssistant, ow: frozenset[str], caps: payload.Caps = payload.FALLBACK) -> list[tuple[str, str, list[er.RegistryEntry]]]:
     """HA-021: (device id, label, entities) of every device a whole-device share may take, by label; an excluded device is never offered."""
     registry, excluded, roles = er.async_get(hass), unshared_entries(hass), energy_roles(hass)
     found = []
     for device in all_devices(hass):
         if device is None:
             continue
-        if ents := whole_device(registry, device.id, excluded, roles, ow):
+        if ents := whole_device(registry, device.id, excluded, roles, ow, caps):
             name = device.name_by_user or device.name or device.id
             maker = " ".join(text for text in (device.manufacturer, device.model) if text)
             found.append((device.id, f"{name} ({maker})" if maker else name, ents))
@@ -516,31 +519,41 @@ def device_control(hass: HomeAssistant, entry: ConfigEntry) -> set[str]:
 
 def role_only(hass: HomeAssistant, entry: ConfigEntry, eid: str) -> bool:
     """RV-57 (A-05): a controllable entity of a ticked device that only the Energy dashboard took out of the share (D6): the owner did not take it out of SunnyHome's hands."""
-    registry, excluded, ow = er.async_get(hass), unshared_entries(hass), other_wallbox_ids(entry.options)
+    registry, excluded, ow, caps = er.async_get(hass), unshared_entries(hass), other_wallbox_ids(entry.options), entry_shape(hass, entry)[0]
     ent = registry.async_get(eid)
-    if ent is None or ent.domain not in CONTROL_DOMAINS or ent.device_id not in (entry.options.get(CONF_DEVICES) or []) or whole_device(registry, ent.device_id, excluded, energy_roles(hass), ow) is not None:
+    if ent is None or ent.domain not in CONTROL_DOMAINS or ent.device_id not in (entry.options.get(CONF_DEVICES) or []) or whole_device(registry, ent.device_id, excluded, energy_roles(hass), ow, caps) is not None:
         return False
-    return any(item.entity_id == eid for item in whole_device(registry, ent.device_id, excluded, {}, ow) or ())
+    return any(item.entity_id == eid for item in whole_device(registry, ent.device_id, excluded, {}, ow, caps) or ())
+
+
+def entry_shape(hass: HomeAssistant, entry: ConfigEntry) -> tuple[payload.Caps, tuple[int, int]]:
+    """LIMIT-011: (the caps whose id rule and whole-device caps apply, the most ticked entities and sensors) of an entry, from its running pusher
+    (Pusher.named): the server's caps once it named them, else the values of a server that names none and 64 and 32 for the ticked lists, as
+    before 0.38.0. Never the shape of one post: a step back (a 422 or 413) must not shrink what is controllable or offered. Per entry, so two
+    entries that talk to different servers never share a rule."""
+    pusher = hass.data.get(DOMAIN, {}).get("pushers", {}).get(entry.entry_id)
+    return pusher.named() if isinstance(pusher, Pusher) else (payload.FALLBACK, (payload.MAX_ENTITIES, payload.MAX_SENSORS))
 
 
 def controllable(hass: HomeAssistant, entry: ConfigEntry) -> set[str]:
     """The control list as enforced: ticked for control, still shared and still shareable. HA-014: a ticked heat entity that supports a target.
     HA-021 (D2): every controllable entity of a whole device too, without a control list."""
     registry = er.async_get(hass)
-    shared = entry.options.get(CONF_ENTITIES, [])[: payload.MAX_ENTITIES]
-    heat = entry.options.get(CONF_HEAT, [])[: payload.MAX_ENTITIES]
+    caps, (most, _) = entry_shape(hass, entry)  # LIMIT-011: the ticked lists are cut where the pusher cuts them
+    shared = entry.options.get(CONF_ENTITIES, [])[:most]
+    heat = entry.options.get(CONF_HEAT, [])[:most]
     excluded = unshared_entries(hass)
     return {
         e for e in entry.options.get(CONF_CONTROL, [])
         if (e in shared and (ent := registry.async_get(e)) is not None and shareable(ent, excluded))
-        or (e in heat and (ent := registry.async_get(e)) is not None and heat_shareable(ent, excluded) and heat_controllable(hass.states.get(e)))
+        or (e in heat and (ent := registry.async_get(e)) is not None and heat_shareable(ent, excluded, caps) and heat_controllable(hass.states.get(e)))
     } | {e for e in device_control(hass, entry) if e.split(".", 1)[0] not in payload.HEAT_DOMAINS or heat_controllable(hass.states.get(e))}
 
 
 def watched(hass: HomeAssistant, entry: ConfigEntry) -> list[str]:
     """The entities the lease watcher follows: the ticked control list (PLAN-031 integration: not the filtered one, so a heat entity that blinked is
     still watched) and HA-021 the controllable entities of the whole devices."""
-    return sorted(set(entry.options.get(CONF_CONTROL, [])[: payload.MAX_ENTITIES]) | device_control(hass, entry))
+    return sorted(set(entry.options.get(CONF_CONTROL, [])[: entry_shape(hass, entry)[1][0]]) | device_control(hass, entry))
 
 
 def hub_plugin(hub: ConfigEntry) -> str | None:
@@ -801,21 +814,51 @@ class Pusher:
         # bindings of entities that leave the snapshot. saved: what the store holds; unconfirmed: the contract came from the store and no 200
         # confirmed it in this run yet.
         self.store = storage.Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.contract")
-        self.saved = self.unconfirmed = False
+        self.saved, self.unconfirmed = None, False
+        # LIMIT-011: the caps the server named in its last 200 (None: an older server, or no answer yet), stored with the contract so a restart
+        # keeps them; the entry's pusher is in hass.data, where the share rules, the lease watcher and the options form ask it (entry_shape)
+        self.served: payload.Caps | None = None
+        hass.data.setdefault(DOMAIN, {}).setdefault("pushers", {})[entry.entry_id] = self
+        # caps_refused: a post built with the served caps was refused (a rolled back server), so they are not taken again in this run;
+        # most_ticked: the widest ticked-list limits of this run, so caps that go away never drop a lease or a command of a ticked entity
+        self.caps_refused, self.too_large_warned, self.most_ticked = False, False, (payload.MAX_ENTITIES, payload.MAX_SENSORS)
         self.delay = 0
         self.retry_at = 0.0
         self.history: HistoryRun | None = None  # PAR-019: set by async_setup_entry
 
     async def load(self) -> None:
-        """HA-021: starts from the stored contract (a damaged store is none)."""
+        """HA-021: starts from the stored contract (a damaged store is none). LIMIT-011: and from the caps stored with it."""
         data = await self.store.async_load()
-        self.contract = self.saved = self.unconfirmed = isinstance(data, dict) and data.get("contract") == 2
+        self.contract = self.unconfirmed = isinstance(data, dict) and data.get("contract") == 2
+        self.saved = data if self.contract else None
+        self.served = payload.Caps.of(data.get("caps")) if self.contract else None
 
     async def remember(self, contract: bool) -> None:
-        """HA-021: stores the contract (only when it changes: a 200 without it, or a refused stored one, removes it)."""
-        if contract != self.saved:
-            await (self.store.async_save({"contract": 2}) if contract else self.store.async_remove())
-        self.saved = contract
+        """HA-021: stores the contract (only when it changes: a 200 without it, or a refused stored one, removes it). LIMIT-011: with the caps the
+        server named, if any."""
+        data = {"contract": 2, **({"caps": self.served.wire()} if self.served is not None else {})} if contract else None
+        if data != self.saved:
+            await (self.store.async_save(data) if data else self.store.async_remove())
+        self.saved = data
+
+    def shape(self, v2: bool) -> tuple[payload.Caps, tuple[int, int]]:
+        """LIMIT-011: (the caps whose id rule applies, the entity and sensor caps) of a post. The 0.20.0 shape follows the server's caps, or the
+        values of a server that names none (payload.FALLBACK); the 0.19.0 shape, a step back included, keeps the old id rule, and it and a post
+        after a 413 (caps_off) carry at most 64 and 32. The ticked lists are cut at ticked() within them."""
+        caps = self.served if v2 and self.served is not None else payload.FALLBACK
+        return caps, ((caps.entities, caps.sensors) if v2 and not self.caps_off else (payload.MAX_ENTITIES, payload.MAX_SENSORS))
+
+    def ticked(self) -> tuple[int, int]:
+        """LIMIT-011: the most ticked entities and sensors: the server's caps once it named them, else 64 and 32 as before 0.38.0 (a server that
+        names no caps keeps every earlier behaviour). The widest of this run: when the caps go away (a rolled back server) a ticked entity stays
+        controllable and watched, so its lease still ends; the post itself is cut by its own shape."""
+        if self.served is not None:
+            self.most_ticked = (max(self.most_ticked[0], self.served.entities), max(self.most_ticked[1], self.served.sensors))
+        return self.most_ticked
+
+    def named(self) -> tuple[payload.Caps, tuple[int, int]]:
+        """LIMIT-011: what entry_shape answers: the caps the server named (else the values of a server that names none) and ticked()."""
+        return self.served or payload.FALLBACK, self.ticked()
 
     @property
     def sent(self) -> frozenset[str]:
@@ -863,7 +906,7 @@ class Pusher:
     def collect(self, v2: bool = False) -> dict:
         """Body with the shared devices; "solax" is null unless this entry reads an inverter (HA-027: link_inverter; GW-002: a goodwe
         entry posts "inverter" in its place; DEYE-003: so does a Deye entry with a valid serial, else "solax" stays null).
-        HA-021: v2 is the 0.20.0 shape: the whole devices, the new keys and the 512 caps (64/32 after a 413)."""
+        HA-021: v2 is the 0.20.0 shape: the whole devices, the new keys and the caps of shape() (64/32 after a 413)."""
         picked = link_inverter(self.hass, self.entry)
         # HA-027: per entry, raised while several inverter entries exist and this one has no valid pick, or its pick is gone (HA-028: an entry
         # without a pick whose single inverter another entry reads is deliberate, no issue)
@@ -886,16 +929,16 @@ class Pusher:
         # SMB-004: the remote report for a SolaX plugin's hub only; SMB-007: settings also for a Growatt, Solis or Sofar hub (read only)
         profile = payload.settings_integration(info["plugin"]) if solax else None
         solax = solax and payload.solax_plugin(info["plugin"])
-        limits = (payload.MAX_DEVICE_ENTITIES, payload.MAX_DEVICE_SENSORS) if v2 and not self.caps_off else (payload.MAX_ENTITIES, payload.MAX_SENSORS)
+        caps, limits = self.shape(v2)
         # HA-021: at the caps a new entity never pushes out one already sent (whose binding SunnyHome would end): sent ones first (a stable sort keeps
         # the entity id order within each group), after the explicitly ticked ones
         devices = sorted(device_entities(self.hass, self.entry), key=lambda ent: ent.entity_id not in self.sent) if v2 else []
         explicit = {eid for key in (*SHARE_KEYS, CONF_PEOPLE) for eid in self.entry.options.get(key, [])}
         self.trimmed = False
         body = payload.build(
-            dt_util.utcnow(), serial, readings, self.entities(v2, devices, limits[0]), controllable(self.hass, self.entry),
-            self.sensors(v2, devices, limits[1]), self.remote(readings) if solax else None, self.settings(hub, profile) if profile else None, domain, info,
-            self.wallbox(), None if self.wallboxes_off else self.other_wallboxes(), v2, limits,
+            dt_util.utcnow(), serial, readings, self.entities(v2, devices, limits[0], caps), controllable(self.hass, self.entry),
+            self.sensors(v2, devices, limits[1], caps), self.remote(readings) if solax else None, self.settings(hub, profile) if profile else None, domain, info,
+            self.wallbox(), None if self.wallboxes_off else self.other_wallboxes(), v2, limits, caps,
         )
         if body.get("inverter") is not None and settings_timings(self.hass, self.entry) is not None and (b := settings_runner.binding_of(domain)) is not None:
             # DEYE-013: only to a SunnyHome whose answer carried "settingsControl" (an older one refuses unknown inverter keys and the whole post)
@@ -1040,9 +1083,10 @@ class Pusher:
         return payload.Entity(eid, state.name, "unknown" if withheld else state.state, None, False, state.last_changed, None, state.attributes,
                               state.attributes.get("unit_of_measurement"), *device, category)
 
-    def entities(self, v2: bool = False, devices: list | None = None, cap: int = payload.MAX_ENTITIES) -> list[payload.Entity]:
+    def entities(self, v2: bool = False, devices: list | None = None, cap: int = payload.MAX_ENTITIES, caps: payload.Caps = payload.FALLBACK) -> list[payload.Entity]:
         """The ticked devices that are still shareable and in the state machine. HA-021: then, for the 0.20.0 shape, the other entities of the whole
-        devices by entity id (an entity also ticked is sent once), up to cap: a device past it sends the first ones by entity id (trimmed)."""
+        devices by entity id (an entity also ticked is sent once), up to cap: a device past it sends the first ones by entity id (trimmed).
+        LIMIT-011: the ticked lists are cut at cap too (64 for the 0.19.0 shape), and caps carry the server's id rule."""
         registry = er.async_get(self.hass)
         items, seen, excluded = [], set(), unshared_entries(self.hass)
 
@@ -1051,16 +1095,17 @@ class Pusher:
                 return
             seen.add(ent.entity_id)
             items.append(self.entity_of(ent, state, v2))
-        for entity_id in self.entry.options.get(CONF_ENTITIES, [])[: payload.MAX_ENTITIES]:
+        pick = min(cap, self.ticked()[0])  # LIMIT-011: the ticked lists stop at 64 unless the server named caps
+        for entity_id in self.entry.options.get(CONF_ENTITIES, [])[:pick]:
             add(registry.async_get(entity_id), lambda ent: shareable(ent, excluded))
         if not self.states_off:  # HA-012: binary sensors, then people
-            for key, rule in ((CONF_BINARY, lambda ent: binary_shareable(ent, excluded)), (CONF_PEOPLE, person_shareable)):
-                for entity_id in self.entry.options.get(key, [])[: payload.MAX_ENTITIES]:
+            for key, rule in ((CONF_BINARY, lambda ent: binary_shareable(ent, excluded, caps)), (CONF_PEOPLE, lambda ent: person_shareable(ent, caps))):
+                for entity_id in self.entry.options.get(key, [])[:pick]:
                     add(registry.async_get(entity_id), rule)
         if not self.heat_off:  # HA-013: heat pumps and boilers last
-            for entity_id in self.entry.options.get(CONF_HEAT, [])[: payload.MAX_ENTITIES]:
-                add(registry.async_get(entity_id), lambda ent: heat_shareable(ent, excluded))
-        items = items[: payload.MAX_ENTITIES]
+            for entity_id in self.entry.options.get(CONF_HEAT, [])[:pick]:
+                add(registry.async_get(entity_id), lambda ent: heat_shareable(ent, excluded, caps))
+        items = items[:pick]
         skipped = {"sensor"} | ({"binary_sensor"} if self.states_off else set()) | (set(payload.HEAT_DOMAINS) if self.heat_off else set())
         for ent in devices or ():  # HA-021: whole_device applied the rules already
             if ent.domain not in skipped:
@@ -1068,7 +1113,7 @@ class Pusher:
         self.trimmed |= len(items) > cap
         return items[:cap]
 
-    def sensors(self, v2: bool = False, devices: list | None = None, cap: int = payload.MAX_SENSORS) -> list[payload.Sensor] | None:
+    def sensors(self, v2: bool = False, devices: list | None = None, cap: int = payload.MAX_SENSORS, caps: payload.Caps = payload.FALLBACK) -> list[payload.Sensor] | None:
         """The ticked sensors still shareable and in the state machine; None (no "sensors" key) while none is ticked (HA-005).
         HA-021: then, for the 0.20.0 shape, the numeric sensors of the whole devices (any class, D3), their state class and Energy dashboard role."""
         ticked = self.entry.options.get(CONF_SENSORS, [])
@@ -1077,7 +1122,7 @@ class Pusher:
             return None
         registry = er.async_get(self.hass)
         items, seen, excluded, roles = [], set(), unshared_entries(self.hass), energy_roles(self.hass) if v2 else {}
-        picked = [(registry.async_get(entity_id), lambda ent: sensor_shareable(ent, excluded)) for entity_id in ticked[: payload.MAX_SENSORS]]
+        picked = [(registry.async_get(entity_id), lambda ent: sensor_shareable(ent, excluded, caps)) for entity_id in ticked[:min(cap, self.ticked()[1])]]
         for ent, rule in picked + [(ent, lambda ent: True) for ent in extra]:  # whole_device applied the rules already
             if ent is None or ent.entity_id in seen or not rule(ent) or (state := self.hass.states.get(ent.entity_id)) is None:
                 continue
@@ -1185,6 +1230,8 @@ class Pusher:
         """HOME-021: the offer goes with the run; a post still in flight writes none after this (one place, so no gap between the two)."""
         self.unloaded = True
         self.hass.data.get(DOMAIN, {}).get("control_path", {}).pop(self.entry.entry_id, None)
+        if (pushers := self.hass.data.get(DOMAIN, {}).get("pushers", {})).get(self.entry.entry_id) is self:  # LIMIT-011: never a reloaded entry's new pusher
+            pushers.pop(self.entry.entry_id)
 
     def offer(self, offered: bool) -> None:
         """HOME-021: the newest answer's offer of a held path (fail closed: no key, no path, and a post without a 200 closes it until the next
@@ -1223,6 +1270,7 @@ class Pusher:
                     except ValueError:
                         answer = None
                     self.answered, self.contract, self.unconfirmed = True, isinstance(answer, dict) and answer.get("contract") == 2, False
+                    self.served = payload.Caps.of(answer.get("caps")) if self.contract and not self.caps_refused else None  # LIMIT-011: every 200 says them anew; none: an older server
                     await self.remember(self.contract)
                     timings = answer.get("settingsControl") if isinstance(answer, dict) else None  # DEYE-013: the core's timings, or none
                     self.hass.data.setdefault(DOMAIN, {}).setdefault("settings_timings", {})[self.entry.entry_id] = timings if settings_runner.valid_timings(timings) else None
@@ -1255,6 +1303,14 @@ class Pusher:
             # DEYE-013: checked first: a rolled-back SunnyHome refuses the settings keys; they wait for the next "settingsControl" answer, nothing else stops
             self.hass.data.setdefault(DOMAIN, {}).setdefault("settings_timings", {})[self.entry.entry_id] = None  # C3: only this entry's
             _LOGGER.warning("SunnyHome rejected a post carrying inverter settings (HTTP 422), probably because its server is older; not sending them until it announces them")
+        elif status == 422 and v2 and self.served is not None:
+            # LIMIT-011: checked before any step back: a post built with the caps the server named (or the stored ones, before a 200 confirmed
+            # them) was refused, as a rolled back server does with a long sensor id. The values of a server that names none for the rest of this
+            # run; the whole devices keep going, and only a second refusal steps back below.
+            self.served, self.caps_refused = None, True
+            await self.remember(self.contract)
+            _LOGGER.warning("SunnyHome rejected a post built with the limits it named (HTTP 422), probably because its server was rolled back; "
+                            "using the earlier limits until this integration is reloaded")
         elif v2 and self.unconfirmed and status is not None and 400 <= status < 500 and status not in (404, 429):
             # 0.27.1: /states never answers 404, so a 404 is a proxy's page during a deploy, not a refused contract
             # HA-021: the stored contract was refused before a 200 confirmed it (a rolled back server: 422, 413, 415, 400 ...; 401 is the token's and
@@ -1305,11 +1361,16 @@ class Pusher:
             self.states_off = True
             _LOGGER.warning("SunnyHome rejected a post carrying binary sensors and people (HTTP 422), probably because its server is older (or another item was refused); "
                             "not sending them until this integration is reloaded")
-        elif status in (413, 422):
+        elif status == 422:
             if not self.warned:
                 self.warned = True
                 _LOGGER.warning("SunnyHome rejected the readings (HTTP %s); continuing", status)
         else:
+            # LIMIT-011: a 413 that no step above answers (the 0.19.0 shape is still too large) backs off like any failure: the same body would
+            # be too large again, so it is never sent again every 10 s
+            if status == 413 and not self.too_large_warned:
+                self.too_large_warned = True
+                _LOGGER.warning("SunnyHome rejected the readings as too large (HTTP 413); trying again less often")
             self.delay = min(self.delay * 2 or BACKOFF_MIN, BACKOFF_MAX)
             self.retry_at = time.monotonic() + self.delay
             _LOGGER.debug("Post failed (HTTP %s); next attempt in %s s", status, self.delay)
